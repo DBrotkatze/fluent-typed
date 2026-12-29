@@ -85,6 +85,7 @@ fn typed() {
                 after_term: false,
             }],
             selectors: vec![],
+            numbers: vec![],
             file: String::new(),
             line: 0,
             comment_line: 0,

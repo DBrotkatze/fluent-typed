@@ -42,6 +42,8 @@ pub enum RefKind {
 pub struct Selector {
     pub variable: String,
     pub keys: Vec<String>,
+    /// The index in `keys` of the default variant.
+    pub default: usize,
     /// As for [`Ref::after_term`].
     pub after_term: bool,
 }
@@ -53,6 +55,17 @@ impl Selector {
         self.keys.len() == 2
             && self.keys.iter().any(|key| key == "true")
             && self.keys.iter().any(|key| key == "false")
+    }
+
+    /// Whether the two values of a Boolean argument pick different variants.
+    /// One key is enough, unless it's the default's: that variant is also what
+    /// the other value picks.
+    pub fn separates_bools(&self) -> bool {
+        let picked = |value: &str| {
+            let matching = self.keys.iter().position(|key| key == value);
+            matching.unwrap_or(self.default)
+        };
+        picked("true") != picked("false")
     }
 }
 
@@ -111,6 +124,8 @@ impl Collector {
                                 ast::VariantKey::NumberLiteral { value } => value.to_owned(),
                             })
                             .collect(),
+                        // The parser guarantees that there is one.
+                        default: variants.iter().position(|v| v.default).unwrap_or(0),
                         after_term: self.after_term,
                     });
                 }
@@ -270,7 +285,12 @@ pub fn check_refs(
         }
     }
 
-    incompatibilities.extend(check_bools(bool_vars, refs, selectors));
+    incompatibilities.extend(check_bools(
+        bool_vars,
+        refs,
+        selectors,
+        Selector::has_bool_keys,
+    ));
 
     if incompatibilities.is_empty() {
         Ok(())
@@ -279,10 +299,16 @@ pub fn check_refs(
     }
 }
 
-/// Check that a pattern uses each Boolean variable only to select between
-/// exactly `[true]` and `[false]`. Part of [`check_refs`], and applied on its
-/// own to referenced messages, which see their caller's arguments.
-pub fn check_bools(bool_vars: &[&str], refs: &[Ref], selectors: &[Selector]) -> Vec<RefsIncompat> {
+/// Check that a pattern uses each Boolean variable only in selectors that
+/// `accepts` allows. Part of [`check_refs`], which wants exactly `[true]` and
+/// `[false]`, and applied on its own to referenced messages, which see their
+/// caller's arguments and only need [`Selector::separates_bools`].
+pub fn check_bools(
+    bool_vars: &[&str],
+    refs: &[Ref],
+    selectors: &[Selector],
+    accepts: fn(&Selector) -> bool,
+) -> Vec<RefsIncompat> {
     let mut incompatibilities = Vec::new();
 
     for variable in bool_vars {
@@ -305,7 +331,7 @@ pub fn check_bools(bool_vars: &[&str], refs: &[Ref], selectors: &[Selector]) -> 
         .iter()
         .filter(|selector| bool_vars.contains(&selector.variable.as_str()))
     {
-        if !selector.has_bool_keys() {
+        if !accepts(selector) {
             incompatibilities.push(RefsIncompat::BoolSelectorMismatch {
                 variable: selector.variable.clone(),
                 found: selector.keys.clone(),

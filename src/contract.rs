@@ -788,8 +788,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
 
     /// Report where the pattern of `origin` misuses one of the accessor's
     /// Boolean arguments: as text it would render "true" or "false", and a
-    /// selector with neither key would always pick its default. One key is
-    /// enough, since the default then covers the other value.
+    /// selector has to pick different variants for the two values.
     fn bools(
         &mut self,
         refs: &[Ref],
@@ -814,12 +813,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             .cloned()
             .collect();
         let (name, attribute) = split_reference(origin);
-        for incompat in check_bools(walk.bool_vars, &refs, &selectors) {
-            if let RefsIncompat::BoolSelectorMismatch { found, .. } = &incompat
-                && found.iter().any(|key| key == "true" || key == "false")
-            {
-                continue;
-            }
+        for incompat in check_bools(walk.bool_vars, &refs, &selectors, Selector::separates_bools) {
             self.report(to_violation(name, attribute, incompat));
         }
     }
@@ -1486,17 +1480,119 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
         };
         // The default variant covers the other value.
         assert_eq!(with_keys("true", "other"), []);
-        assert_eq!(with_keys("off", "false"), []);
-        // Neither value ever matches: always the default.
-        assert_eq!(
-            with_keys("yes", "no"),
-            [ContractViolation::BoolSelectorMismatch {
-                message: "state".into(),
-                attribute: None,
-                variable: "on".into(),
-                found: vec!["yes".into(), "no".into()],
-            }]
-        );
+        assert_eq!(with_keys("false", "other"), []);
+        // Both values pick the default: neither matches a key, or the one that
+        // does matches the default's.
+        for (a, b) in [("yes", "no"), ("off", "false"), ("off", "true")] {
+            assert_eq!(
+                with_keys(a, b),
+                [ContractViolation::BoolSelectorMismatch {
+                    message: "state".into(),
+                    attribute: None,
+                    variable: "on".into(),
+                    found: vec![a.into(), b.into()],
+                }]
+            );
+        }
+    }
+
+    /// What `status` renders in `ftl` with the given argument.
+    fn render(ftl: &str, name: &'static str, value: &'static str) -> Result<String, L10nError> {
+        let bundle = crate::prelude::L10nBundle::new_without_isolation("en", ftl).unwrap();
+        let mut args = crate::prelude::FluentArgs::new();
+        args.set(name, value);
+        bundle.msg("status", Some(args))
+    }
+
+    #[test]
+    fn bool_selectors_are_accepted_exactly_when_fluent_tells_the_values_apart() {
+        const KEYS: [&str; 4] = ["true", "false", "on", "other"];
+        // Every selector with one to three variants and every choice of default.
+        let mut key_lists: Vec<Vec<&str>> = vec![vec![]];
+        let mut selects = Vec::new();
+        for _ in 0..3 {
+            key_lists = key_lists
+                .iter()
+                .flat_map(|keys| KEYS.map(|key| [keys.as_slice(), &[key]].concat()))
+                .collect();
+            for keys in &key_lists {
+                for default in 0..keys.len() {
+                    let variants: String = keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, key)| {
+                            let star = if i == default { "*" } else { "" };
+                            format!("    {star}[{key}] V{i}\n")
+                        })
+                        .collect();
+                    selects.push(format!("{{ $on ->\n{variants}}}"));
+                }
+            }
+        }
+        // The ways a pattern other than the accessor's own sees its arguments.
+        for (shape, before) in [
+            ("a message", "status = { m }\nm = "),
+            ("two messages", "status = { a }\na = { m }\nm = "),
+            (
+                "a message after a nested term",
+                "status = { -t }\n-n = N\n-t = { -n } { m }\nm = ",
+            ),
+            (
+                "a term after a nested term",
+                "status = { -t }\n-n = N\n-t = { -n } ",
+            ),
+        ] {
+            for select in &selects {
+                let ftl = format!("{before}{select}\n");
+                let differs =
+                    render(&ftl, "on", "true").unwrap() != render(&ftl, "on", "false").unwrap();
+                assert_eq!(bool_violations(&ftl).is_empty(), differs, "{shape}: {ftl}");
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_references_always_format() {
+        // `$on` is the accessor's argument and `$x` the term's. `m` has no term
+        // in it: one hidden there is not seen yet (#57).
+        const PIECES: [&str; 6] = [
+            "text",
+            "{ $x }",
+            "{ -n }",
+            "{ m }",
+            "{ -n(x: 2) }",
+            "{ $x ->\n    [1] { -n }\n   *[b] { $x }\n}",
+        ];
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for a in PIECES {
+            for b in PIECES {
+                for c in PIECES {
+                    for m in ["M", "{ $x }", "{ $gone }"] {
+                        for call in ["{ -t }", "{ -t(x: 1) }", "{ -t(x: \"b\") }"] {
+                            let ftl = format!(
+                                "status = {call}\n-n = N{{ $x }}\nm = {m}\n-t = {a} {b} {c}\n"
+                            );
+                            let formats = render(&ftl, "on", "true").is_ok();
+                            let found = bool_violations(&ftl);
+                            if found.is_empty() {
+                                assert!(formats, "accepted, but fails to format:\n{ftl}");
+                                accepted += 1;
+                            } else {
+                                // Which variant is picked isn't known, so a
+                                // select may be rejected for the other one.
+                                assert!(
+                                    !formats || ftl.contains("->"),
+                                    "rejected, but formats:\n{ftl}\n{found:?}"
+                                );
+                                rejected += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 100 && rejected > 100, "{accepted} {rejected}");
     }
 
     #[test]

@@ -26,6 +26,7 @@ impl Message {
         if let Some(value) = message.value.as_ref() {
             let (pattern_refs, selectors) = find_refs_and_selectors(value);
             let mut variables = find_variable_references(value);
+            let numbers = number_variables(&variables);
             tic.update_types(&mut variables);
             let elements = find_elements(value, tic.element_vars(), tic.element_terms());
             // Element variables are positional gaps, not function arguments.
@@ -49,6 +50,7 @@ impl Message {
                 elements,
                 pattern_refs,
                 selectors,
+                numbers,
                 file: file.to_owned(),
                 line: lines.line_of(message.id.name),
                 comment_line,
@@ -59,6 +61,7 @@ impl Message {
             // The message comment also types the attributes' variables — a
             // fluent attribute cannot carry a comment of its own.
             let mut variables = find_variable_references(&attribute.value);
+            let numbers = number_variables(&variables);
             tic.update_types(&mut variables);
             // A message with no value of its own produced no value-Message to
             // carry its comment; attach it to the first attribute so the
@@ -78,6 +81,7 @@ impl Message {
                 elements: vec![],
                 pattern_refs,
                 selectors,
+                numbers,
                 file: file.to_owned(),
                 line: lines.line_of(attribute.id.name),
                 comment_line: if carries_comment { comment_line } else { 0 },
@@ -85,6 +89,15 @@ impl Message {
         }
         found
     }
+}
+
+/// The variables typed `Number`: by the syntax, if comments aren't applied yet.
+fn number_variables(variables: &[Variable]) -> Vec<String> {
+    variables
+        .iter()
+        .filter(|v| v.typ == VarType::Number)
+        .map(|v| v.id.clone())
+        .collect()
 }
 
 /// Collect every `$variable` referenced anywhere in a message pattern, in the

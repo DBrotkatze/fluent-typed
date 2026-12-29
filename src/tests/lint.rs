@@ -1265,3 +1265,86 @@ fn a_translations_own_references_must_fit_the_inferred_arguments() {
     // inference existed.
     assert_eq!(types("{ NUMBER($n) }", "{ $n }"), (true, vec![]));
 }
+
+#[test]
+fn a_helper_only_a_translation_has_must_fit_the_inferred_arguments() {
+    let langs = vec![
+        bundle(
+            "# $n (String)\na = { $n }\nstatus = { a }\n",
+            "en.ftl",
+            "en",
+        ),
+        bundle(
+            "a = { $n }\nextra = { NUMBER($n) }\nstatus = { extra }\n",
+            "fr.ftl",
+            "fr",
+        ),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("status")));
+    assert!(
+        analyzed.warnings.contains(
+            &"fr.ftl:3: message 'status' is not generated — the 'fr' translation references \
+              messages that can't share its arguments: $n is used as a number in message \
+              'extra' (fr.ftl:2) but is (String) in message 'status' (en.ftl:3)"
+                .to_string()
+        ),
+        "{:?}",
+        analyzed.warnings
+    );
+}
+
+#[test]
+fn an_inferred_argument_is_accepted_exactly_when_every_translation_can_use_it() {
+    use crate::prelude::{FluentArgs, FluentValue, L10nBundle};
+
+    let render = |ftl: &str, n: FluentValue<'static>| {
+        let mut args = FluentArgs::new();
+        args.set("n", n);
+        L10nBundle::new_without_isolation("en", ftl)
+            .unwrap()
+            .msg("status", Some(args))
+            .unwrap()
+    };
+    let bodies = [
+        "{ $n }",
+        "{ NUMBER($n) }",
+        "{ $n ->\n    [one] one\n   *[other] other\n}",
+        "{ NUMBER($n) ->\n    [one] one\n   *[other] other\n}",
+        "{ $n ->\n    [1] one\n   *[many] other\n}",
+    ];
+    for typ in ["String", "Number"] {
+        for body in bodies {
+            // The translation's helper: missing in English, or untyped there,
+            // or the message English takes the argument from. Its comment, if
+            // any, doesn't count: only the default locale's do.
+            for (helper, in_english) in [("extra", ""), ("extra", "extra = { $n }\n"), ("a", "")] {
+                for comment in ["", "# $n (String)\n", "# $n (Number)\n"] {
+                    for route in [
+                        format!("status = {{ {helper} }}\n"),
+                        format!("status = {{ b }}\nb = {{ {helper} }}\n"),
+                        format!("status = {{ -t }}\n-n = N\n-t = {{ -n }} {{ {helper} }}\n"),
+                    ] {
+                        let en =
+                            format!("# $n ({typ})\na = {{ $n }}\nstatus = {{ a }}\n{in_english}");
+                        let fr = format!("{comment}{helper} = {body}\n{route}");
+                        // Rendered as a number is what the translator meant.
+                        let meant = render(&fr, 1.into());
+                        let shown = match typ {
+                            "String" => render(&fr, "1".into()),
+                            _ => meant.clone(),
+                        };
+                        let langs = vec![bundle(&en, "en.ftl", "en"), bundle(&fr, "fr.ftl", "fr")];
+                        let analyzed = Analyzed::from(&langs, &langs[0]);
+                        assert_eq!(
+                            analyzed.common.contains(&Id::new_msg("status")),
+                            shown == meant,
+                            "({typ}) shows {shown:?}, meant {meant:?}\n{en}\n{fr}\n{:?}",
+                            analyzed.warnings
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

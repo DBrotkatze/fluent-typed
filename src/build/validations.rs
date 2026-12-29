@@ -280,16 +280,18 @@ fn argument_clashes(
     let mut clashes = Vec::new();
     for name in referenced {
         let key = split_reference(name);
-        // The default locale decides the types and gaps.
-        let (Some(source), Some(translated)) = (default_by_id.get(&key), graph.by_id.get(&key))
-        else {
+        let Some(translated) = graph.by_id.get(&key) else {
             continue;
         };
+        // The default locale decides the types and gaps, if it has the message.
+        let source = default_by_id.get(&key);
         for arg in &msg.variables {
             if msg.uses_variable(&arg.id) || !translated.uses_variable(&arg.id) {
                 continue;
             }
-            if source.has_gap(&arg.id) {
+            if let Some(source) = source
+                && source.has_gap(&arg.id)
+            {
                 clashes.push(format!(
                     "${} is (Element) in {} but an argument of {}",
                     arg.id,
@@ -297,8 +299,11 @@ fn argument_clashes(
                     msg.describe(),
                 ));
             }
-            let needed = source.variables.iter().find(|v| v.id == arg.id);
-            if let Some(needed) = needed
+            let needed = source.and_then(|s| {
+                let var = s.variables.iter().find(|v| v.id == arg.id)?;
+                Some((var, s))
+            });
+            if let Some((needed, source)) = needed
                 && needed.typ != VarType::Any
                 && needed.typ != arg.typ
             {
@@ -311,6 +316,18 @@ fn argument_clashes(
                     arg.id,
                     needed.typ,
                     source.describe(),
+                    msg.describe(),
+                ));
+            } else if translated.numbers.contains(&arg.id)
+                && !matches!(arg.typ, VarType::Number | VarType::Any)
+            {
+                // Fluent shows a string as `NUMBER()` there, or always picks
+                // the selector's default. An untyped argument can be a number.
+                clashes.push(format!(
+                    "${} is used as a number in {} but is ({:?}) in {}",
+                    arg.id,
+                    translated.describe(),
+                    arg.typ,
                     msg.describe(),
                 ));
             }

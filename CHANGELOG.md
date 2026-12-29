@@ -10,13 +10,15 @@
   variables keep their type and come first. If the referenced messages' variables
   can't be combined (different types, an `(Element)` in one of them, or names such
   as `$user-name` and `$user_name` that become the same parameter), the message is
-  skipped with a warning naming both. Every locale's references are checked.
+  skipped with a warning naming both. Every locale's references are checked,
+  including those to messages only a translation has.
 
 ### Fixed
 - A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
   *referenced* message, or in a term after a nested term, rendered as the text
-  `true` or `false`; a referenced selector with neither key always picked its
-  default. The build now skips the accessor with a warning, and `new_external` /
+  `true` or `false`; a referenced selector that doesn't tell the values apart
+  (neither key, or only one and on the default variant, as in
+  `[on] … *[false] …`) always picked its default. The build now skips the accessor with a warning, and `new_external` /
   `validate_ftl` reject the file, as they already did for the accessor's own
   message.
 - In a term, a variable in one select variant was treated as following a nested

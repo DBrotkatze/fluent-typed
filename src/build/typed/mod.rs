@@ -25,6 +25,9 @@ pub struct Message {
     /// Direct variable selectors and their variant keys, used to validate
     /// Boolean selector contracts across locales.
     pub selectors: Vec<Selector>,
+    /// The variables the pattern's syntax uses as numbers (`NUMBER($n)` or a
+    /// plural selector), whatever the comment says.
+    pub numbers: Vec<String>,
     /// The `.ftl` file this message was parsed from (for diagnostics).
     pub file: String,
     /// The 1-based line of the message (or attribute) id.
@@ -74,6 +77,7 @@ impl PartialEq for Message {
             && self.elements == other.elements
             && self.pattern_refs == other.pattern_refs
             && self.selectors == other.selectors
+            && self.numbers == other.numbers
     }
 }
 

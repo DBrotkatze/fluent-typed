@@ -117,8 +117,10 @@ fn typed() {
             selectors: vec![Selector {
                 after_term: false,
                 variable: "num".to_string(),
+                default: 1,
                 keys: vec!["0".to_string(), "other".to_string()],
             }],
+            numbers: vec!["num".to_string()],
             file: String::new(),
             line: 0,
             comment_line: 0,
