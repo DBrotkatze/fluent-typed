@@ -564,6 +564,9 @@ pub(crate) struct Resolver<'g, G: RefGraph> {
     graph: &'g G,
     violations: Vec<ContractViolation>,
     reported: FxHashSet<ContractViolation>,
+    /// Memoized per-message result of whether resolving that message reaches
+    /// any term (directly or transitively through other messages).
+    reaches_term: FxHashMap<String, bool>,
 }
 
 /// Where a walk is: the entries on the current reference path (for cycle
@@ -582,6 +585,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             graph,
             violations: Vec::new(),
             reported: FxHashSet::default(),
+            reaches_term: FxHashMap::default(),
         }
     }
 
@@ -609,7 +613,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             accessor: accessor.clone(),
             allowed,
         };
-        self.walk(refs, &accessor, Scope::Accessor, &mut walk);
+        self.walk(refs, &accessor, Scope::Accessor, false, &mut walk);
     }
 
     pub(crate) fn into_violations(self) -> Vec<ContractViolation> {
@@ -622,12 +626,22 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         }
     }
 
-    fn walk(&mut self, refs: &[Ref], origin: &str, scope: Scope, walk: &mut Walk<'_>) {
+    /// Walk `refs` and return `true` if resolving them reaches any term
+    /// (directly or transitively through message references).
+    fn walk(
+        &mut self,
+        refs: &[Ref],
+        origin: &str,
+        scope: Scope,
+        mut after_nested_term: bool,
+        walk: &mut Walk<'_>,
+    ) -> bool {
         // Inside a term, fluent-bundle forgets the term's own arguments once a
-        // nested term has been resolved, and looks later variables up in the
-        // accessor's arguments. Refs are in document order, so this tracks
-        // "after a nested term" (conservatively across select variants).
-        let mut after_nested_term = false;
+        // nested term has been resolved (directly or via a referenced message),
+        // and looks later variables up in the accessor's arguments. Refs are in
+        // document order, so this tracks "after a nested term" (conservatively
+        // across select variants).
+        let mut resolved_term = false;
         for r in refs {
             match r.kind {
                 RefKind::Function => {
@@ -665,10 +679,17 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 RefKind::Term | RefKind::TermAttribute => {
                     self.term(r, origin, walk);
                     after_nested_term = true;
+                    resolved_term = true;
                 }
-                RefKind::Message => self.message(r, origin, scope, walk),
+                RefKind::Message => {
+                    if self.message(r, origin, scope, after_nested_term, walk) {
+                        after_nested_term = true;
+                        resolved_term = true;
+                    }
+                }
             }
         }
+        resolved_term
     }
 
     fn term(&mut self, r: &Ref, origin: &str, walk: &mut Walk<'_>) {
@@ -697,12 +718,19 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         // arguments (see `TermVariableAfterNestedTerm`).
         if walk.visited.insert(key.clone()) {
             walk.stack.push(key.clone());
-            self.walk(&refs, &key, Scope::Term, walk);
+            self.walk(&refs, &key, Scope::Term, false, walk);
             walk.stack.pop();
         }
     }
 
-    fn message(&mut self, r: &Ref, origin: &str, scope: Scope, walk: &mut Walk<'_>) {
+    fn message(
+        &mut self,
+        r: &Ref,
+        origin: &str,
+        scope: Scope,
+        after_nested_term: bool,
+        walk: &mut Walk<'_>,
+    ) -> bool {
         let (id, attribute) = split_reference(&r.name);
         let graph = self.graph;
         let Some(refs) = graph.message_refs(id, attribute) else {
@@ -718,21 +746,30 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
             };
             self.report(violation);
-            return;
+            return false;
         };
         if self.enter_cycle(&r.name, walk) {
-            return;
+            return false;
         }
         // Inside a term, a message reference is resolved in the term's scope,
-        // not the accessor's, so its variables aren't checked.
+        // not the accessor's, so its variables aren't checked until a nested
+        // term clobbers the term's local arguments.
         let inner = match scope {
             Scope::Term => Scope::Term,
             _ => Scope::ReferencedMessage,
         };
-        if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
+        let inner_after = matches!(scope, Scope::Term) && after_nested_term;
+        if walk
+            .visited
+            .insert(format!("{inner:?}:{inner_after}:{}", r.name))
+        {
             walk.stack.push(r.name.clone());
-            self.walk(&refs, &r.name, inner, walk);
+            let reaches = self.walk(&refs, &r.name, inner, inner_after, walk);
             walk.stack.pop();
+            self.reaches_term.insert(r.name.clone(), reaches);
+            reaches
+        } else {
+            self.reaches_term.get(&r.name).copied().unwrap_or(false)
         }
     }
 
@@ -1197,6 +1234,71 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
             "-inner = hi\n-outer = { -inner } { $name }\n",
         );
         validate_ftl(passed.as_bytes(), CONTRACTS).unwrap();
+    }
+
+    #[test]
+    fn a_term_variable_after_a_message_reaching_a_term_is_rejected() {
+        // Direct message -> term hop inside a term.
+        let direct = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "-n = N
+m = { -n }
+-t = { m } { $x }
+",
+        );
+        assert_eq!(
+            violations(&direct),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // Transitive message -> message -> term hop inside a term.
+        let transitive = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "-n = N
+m2 = { -n }
+m1 = { m2 }
+-t = { m1 } { $x }
+",
+        );
+        assert_eq!(
+            violations(&transitive),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // Re-using an already-visited message that reaches a term in a second term.
+        let reused = with_hello(
+            "{ $name } { -t1 } { -t2(x: 1) }",
+            "-n = N
+m = { -n }
+-t1 = { m }
+-t2 = { m } { $x }
+",
+        );
+        assert_eq!(
+            violations(&reused),
+            [ContractViolation::TermVariableAfterNestedTerm {
+                term: "-t2".into(),
+                variable: "x".into(),
+                message: "hello".into(),
+            }]
+        );
+
+        // A message that does NOT reach any term does not clobber the term's local args.
+        let plain = with_hello(
+            "{ $name } { -t(x: 1) }",
+            "m = plain
+-t = { m } { $x }
+",
+        );
+        validate_ftl(plain.as_bytes(), CONTRACTS).unwrap();
     }
 
     #[test]
