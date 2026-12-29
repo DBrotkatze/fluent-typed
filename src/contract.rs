@@ -653,6 +653,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     /// The messages found to be formatted with the accessor's arguments, as
     /// `message` or `message.attribute`: the ones it references, except from
     /// inside a term that still has its own arguments.
+    // Only the build knows the types and gaps to compare.
+    #[cfg_attr(not(feature = "build"), allow(dead_code))]
     pub(crate) fn sees_arguments(&self) -> &[String] {
         &self.sees_arguments
     }
