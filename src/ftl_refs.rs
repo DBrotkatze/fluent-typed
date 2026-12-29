@@ -251,6 +251,21 @@ pub fn check_refs(
         }
     }
 
+    incompatibilities.extend(check_bools(bool_vars, refs, selectors));
+
+    if incompatibilities.is_empty() {
+        Ok(())
+    } else {
+        Err(incompatibilities)
+    }
+}
+
+/// Check that a pattern uses each Boolean variable only to select between
+/// exactly `[true]` and `[false]`. Part of [`check_refs`], and applied on its
+/// own to referenced messages, which see their caller's arguments.
+pub fn check_bools(bool_vars: &[&str], refs: &[Ref], selectors: &[Selector]) -> Vec<RefsIncompat> {
+    let mut incompatibilities = Vec::new();
+
     for variable in bool_vars {
         let reference_count = refs
             .iter()
@@ -279,9 +294,5 @@ pub fn check_refs(
         }
     }
 
-    if incompatibilities.is_empty() {
-        Ok(())
-    } else {
-        Err(incompatibilities)
-    }
+    incompatibilities
 }

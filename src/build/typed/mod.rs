@@ -12,6 +12,8 @@ pub use type_in_comment::{Annotation, annotation};
 pub struct Message {
     pub id: Id,
     pub comment: Vec<String>,
+    /// The accessor's arguments: the pattern's own variables, then the ones
+    /// inferred from the messages it references (see `infer_arguments`).
     pub variables: Vec<Variable>,
     /// The `(Element)`-annotated split points, in the order they appear in the
     /// message pattern. Empty for ordinary (non-structured) messages.
@@ -31,6 +33,16 @@ pub struct Message {
     /// comment. Comment blocks are contiguous, so `comment[i]` is at
     /// `comment_line + i`.
     pub comment_line: usize,
+}
+
+impl Message {
+    /// Whether the pattern itself uses `$name`, as opposed to only a message
+    /// it references.
+    pub fn uses_variable(&self, name: &str) -> bool {
+        self.pattern_refs
+            .iter()
+            .any(|r| r.kind == RefKind::Variable && r.name == name)
+    }
 }
 
 /// Equality compares the *semantic* shape of a message — its id, comment,
@@ -91,7 +103,7 @@ impl Id {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Variable {
     pub id: String,
     pub typ: VarType,

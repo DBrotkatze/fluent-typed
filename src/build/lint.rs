@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::build::LangBundle;
+use crate::build::infer::{index, referenced_messages};
 use crate::build::typed::{
     Annotation, ElementKind, Id, Message, Ref, RefKind, VarType, annotation,
 };
@@ -43,7 +44,7 @@ pub fn check(langs: &[LangBundle], default: &LangBundle, common: &HashSet<Id>) -
 
     let mut mistakes = Vec::new();
     for msg in &default.messages {
-        mistakes.extend(comment_mistakes(msg, &refs_by_message));
+        mistakes.extend(comment_mistakes(msg, &refs_by_message, &default.messages));
     }
     mistakes.extend(detached_comments(default));
     mistakes.sort();
@@ -71,13 +72,26 @@ pub fn check(langs: &[LangBundle], default: &LangBundle, common: &HashSet<Id>) -
         })
         .collect();
 
+    let by_id = index(&default.messages);
     let mut untyped = Vec::new();
-    for msg in &default.messages {
-        if common.contains(&msg.id) {
-            untyped.extend(untyped_variables(msg, &element_vars));
+    for msg in default.messages.iter().filter(|m| common.contains(&m.id)) {
+        let (own, inferred): (Vec<&str>, Vec<&str>) = msg
+            .variables
+            .iter()
+            .filter(|v| v.typ == VarType::Any)
+            .map(|v| v.id.as_str())
+            .partition(|v| msg.uses_variable(v));
+        untyped.extend(untyped_variables(msg, &own, &element_vars));
+        // An inferred argument is typed where it's used, so report it there.
+        if !inferred.is_empty() {
+            for source in referenced_messages(msg, &by_id) {
+                untyped.extend(untyped_variables(source, &inferred, &element_vars));
+            }
         }
     }
     untyped.sort();
+    // The same message can be reached from several others.
+    untyped.dedup();
 
     Lints {
         mistakes,
@@ -90,7 +104,11 @@ pub fn check(langs: &[LangBundle], default: &LangBundle, common: &HashSet<Id>) -
 /// scanning one message's comment. `refs_by_message` maps each message name to
 /// every pattern reference of its value *and* its attributes, so an annotation
 /// pointing at an *attribute*'s variable is seen too.
-fn comment_mistakes(msg: &Message, refs_by_message: &HashMap<&str, Vec<&Ref>>) -> Vec<String> {
+fn comment_mistakes(
+    msg: &Message,
+    refs_by_message: &HashMap<&str, Vec<&Ref>>,
+    messages: &[Message],
+) -> Vec<String> {
     if msg.comment.is_empty() {
         return Vec::new();
     }
@@ -104,7 +122,21 @@ fn comment_mistakes(msg: &Message, refs_by_message: &HashMap<&str, Vec<&Ref>>) -
         let Some(a) = annotation(line) else { continue };
         let at = format!("{}:{}", msg.file, msg.comment_line + i);
         if a.is_recognized() {
-            if !target_exists(&a, refs) {
+            if target_exists(&a, refs) {
+                continue;
+            }
+            let inferred = !a.is_term
+                && messages
+                    .iter()
+                    .filter(|m| m.id.message == msg.id.message)
+                    .any(|m| m.variables.iter().any(|v| v.id == a.name));
+            if inferred {
+                out.push(format!(
+                    "{at}: comment annotates ${} but {} only uses it through a message it \
+                     references — its type is read there, so annotate it there instead",
+                    a.name, msg.id,
+                ));
+            } else {
                 out.push(format!(
                     "{at}: comment annotates {}{} but {} references no such {}",
                     a.sigil(),
@@ -190,14 +222,18 @@ fn ineffective_annotations(lang: &LangBundle) -> Vec<String> {
     out
 }
 
-/// Strict-only — every variable of a generated message must resolve to a
-/// concrete type. An attribute's variables are typed via the parent message's
+/// Strict-only — the variables named in `untyped` that `msg` itself uses must
+/// resolve to a concrete type. An attribute's variables are typed via the parent message's
 /// comment, so they are checked here too. Variables annotated `(Element)`
 /// (listed in `element_vars` as `(message, variable)` pairs) are skipped.
-fn untyped_variables(msg: &Message, element_vars: &HashSet<(&str, &str)>) -> Vec<String> {
+fn untyped_variables(
+    msg: &Message,
+    untyped: &[&str],
+    element_vars: &HashSet<(&str, &str)>,
+) -> Vec<String> {
     msg.variables
         .iter()
-        .filter(|v| v.typ == VarType::Any)
+        .filter(|v| untyped.contains(&v.id.as_str()) && msg.uses_variable(&v.id))
         .filter(|v| !element_vars.contains(&(msg.id.message.as_str(), v.id.as_str())))
         .map(|v| {
             format!(

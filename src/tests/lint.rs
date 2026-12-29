@@ -969,3 +969,179 @@ fn an_unreadable_locales_folder_names_the_reason() {
     // The OS reason follows, e.g. "No such file or directory (os error 2)".
     assert!(message.len() > 70, "{message}");
 }
+
+// ----------------------------------------------------------------------------
+// Arguments inferred through message references.
+// ----------------------------------------------------------------------------
+
+/// A message's arguments as `name: Type`, in accessor order.
+fn arguments(bundle: &LangBundle, id: &str) -> Vec<String> {
+    let msg = bundle.messages.iter().find(|m| m.id == Id::new_msg(id));
+    msg.unwrap()
+        .variables
+        .iter()
+        .map(|v| format!("{}: {:?}", v.id, v.typ))
+        .collect()
+}
+
+#[test]
+fn a_reference_does_not_change_the_type_of_an_own_variable() {
+    // `mixed` was generated before inference existed; its signature must stay.
+    let en = bundle(
+        "# $name (String)\ngreeting = Hi { $name }\nmixed = { $name }: { greeting }\n",
+        "en.ftl",
+        "en",
+    );
+    assert_eq!(arguments(&en, "mixed"), ["name: Any"]);
+}
+
+#[test]
+fn a_concrete_type_wins_over_an_untyped_use() {
+    let en = bundle(
+        "a = { $n }\n# $n (Number)\nb = { $n }\nboth = { a } { b }\n",
+        "en.ftl",
+        "en",
+    );
+    assert_eq!(arguments(&en, "both"), ["n: Number"]);
+    assert!(en.type_conflicts.is_empty(), "{:?}", en.type_conflicts);
+}
+
+#[test]
+fn conflicting_referenced_types_drop_the_message() {
+    let langs = vec![bundle(
+        "# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\nboth = { a } { b }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("both")));
+    assert!(analyzed.common.contains(&Id::new_msg("a")));
+    assert_eq!(
+        analyzed.warnings,
+        [
+            "en.ftl:5: message 'both' is not generated — the messages it references need \
+             different types for the same variable: $n is (String) in message 'a' (en.ftl:2) \
+             but (Number) in message 'b' (en.ftl:4)"
+        ],
+    );
+}
+
+#[test]
+fn an_inferred_signature_is_checked_in_every_locale() {
+    let en = "# $name (String)\ngreeting = Hi { $name }\nwelcome = { greeting } Welcome.\n";
+    // Using fewer arguments, or the argument directly, is fine.
+    for welcome in ["Bienvenue.", "Bienvenue { $name }.", "{ greeting } !"] {
+        let langs = vec![
+            bundle(en, "en.ftl", "en"),
+            bundle(
+                &format!("greeting = Salut {{ $name }}\nwelcome = {welcome}\n"),
+                "fr.ftl",
+                "fr",
+            ),
+        ];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(analyzed.warnings.is_empty(), "{:?}", analyzed.warnings);
+        assert!(analyzed.common.contains(&Id::new_msg("welcome")));
+    }
+    // The default locale decides the arguments: a translation can't add one.
+    let langs = vec![
+        bundle("other = Hi\nwelcome = Welcome\n", "en.ftl", "en"),
+        bundle("other = { $x }\nwelcome = { other }\n", "fr.ftl", "fr"),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("welcome")));
+}
+
+#[test]
+fn an_element_variable_is_not_inferred() {
+    for ftl in [
+        // `$icon` is a gap in the referenced message...
+        "# $icon (Element)\nnotice = See { $icon }\ncaller = { notice }\n",
+        // ...or in the caller itself.
+        "help = Click { $icon }\n# $icon (Element)\ncaller = { $icon } { help }\n",
+    ] {
+        let langs = vec![bundle(ftl, "en.ftl", "en")];
+        assert!(arguments(&langs[0], "caller").is_empty());
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")), "{ftl}");
+    }
+}
+
+#[test]
+fn reference_cycles_are_reported_not_followed() {
+    let langs = vec![bundle(
+        "a = { b } { $x }\nb = { a } { $y }\nself = { self }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.is_empty(), "{:?}", analyzed.common);
+}
+
+#[test]
+fn a_bool_misused_in_a_referenced_message_drops_the_message() {
+    let en = "# $on (Bool)\nstate = { $on ->\n    [true] on\n   *[false] off\n}\n\
+              status = Feature is { state }\n";
+    let langs = vec![
+        bundle(en, "en.ftl", "en"),
+        bundle("state = { $on }\nstatus = { state }\n", "fr.ftl", "fr"),
+    ];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.is_empty(), "{:?}", analyzed.common);
+    assert!(
+        analyzed.warnings.iter().any(|w| w.contains(
+            "message 'status' is not generated — the 'fr' translation would fail to format"
+        )),
+        "{:?}",
+        analyzed.warnings
+    );
+}
+
+#[test]
+fn an_untyped_inferred_argument_is_reported_where_it_is_used() {
+    let langs = vec![bundle(
+        "greeting = Hi { $name }\nwelcome = { greeting }\n",
+        "main.ftl",
+        "en",
+    )];
+    // Also when only `welcome` is generated.
+    for common in [
+        Analyzed::from(&langs, &langs[0]).common,
+        [Id::new_msg("welcome")].into(),
+    ] {
+        let untyped = lint::check(&langs, &langs[0], &common).untyped;
+        assert_eq!(untyped.len(), 1, "{untyped:?}");
+        assert!(
+            untyped[0].starts_with("main.ftl:1: variable $name in message 'greeting'"),
+            "{untyped:?}"
+        );
+    }
+}
+
+#[test]
+fn annotating_an_inferred_argument_on_the_caller_points_to_the_source() {
+    let lints = lints_of(
+        "# $name (String)\ngreeting = Hi { $name }\n\n# $name (String)\nwelcome = { greeting }\n",
+    );
+    assert_eq!(
+        lints.mistakes,
+        [
+            "main.ftl:4: comment annotates $name but message 'welcome' only uses it through a \
+             message it references — its type is read there, so annotate it there instead"
+        ],
+    );
+}
+
+#[test]
+fn arguments_are_inferred_across_files() {
+    let en = "target/test-lint/infer-across-files/en";
+    std::fs::create_dir_all(en).unwrap();
+    std::fs::write(format!("{en}/a.ftl"), "welcome = { greeting }\n").unwrap();
+    std::fs::write(
+        format!("{en}/b.ftl"),
+        "# $name (String)\ngreeting = Hi { $name }\n",
+    )
+    .unwrap();
+    let bundle = LangBundle::from_folder(std::path::Path::new(en), "en", true).unwrap();
+    assert_eq!(arguments(&bundle, "welcome"), ["name: String"]);
+}

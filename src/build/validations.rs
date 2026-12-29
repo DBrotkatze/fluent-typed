@@ -1,15 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use std::borrow::Cow;
 
 use crate::build::LangBundle;
-use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, VarType};
+use crate::build::infer::{ById, index};
+use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, Selector, VarType};
 use crate::contract::{RefGraph, Resolver, render_elements};
 use crate::ftl_refs::{RefsIncompat, check_refs};
-
-/// A locale's messages by `(message, attribute)`, which is also how the
-/// reference check looks them up.
-type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
 
 fn key(id: &Id) -> (&str, Option<&str>) {
     (id.message.as_str(), id.attribute.as_deref())
@@ -24,13 +21,10 @@ struct BuildGraph<'b> {
 
 impl<'b> BuildGraph<'b> {
     fn new(lang: &'b LangBundle) -> Self {
-        let mut by_id: ById = HashMap::with_capacity(lang.messages.len());
-        for m in &lang.messages {
-            // Keep the first occurrence — significant when duplicate keys are
-            // allowed.
-            by_id.entry(key(&m.id)).or_insert(m);
+        Self {
+            lang,
+            by_id: index(&lang.messages),
         }
-        Self { lang, by_id }
     }
 }
 
@@ -38,6 +32,13 @@ impl RefGraph for BuildGraph<'_> {
     fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
         let m = self.by_id.get(&(message, attribute))?;
         Some(Cow::Borrowed(m.pattern_refs.as_slice()))
+    }
+
+    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]> {
+        match self.by_id.get(&(message, attribute)) {
+            Some(m) => Cow::Borrowed(m.selectors.as_slice()),
+            None => Cow::Borrowed(&[]),
+        }
     }
 
     fn message_exists(&self, message: &str) -> bool {
@@ -166,11 +167,20 @@ impl Analyzed {
                     missing_in.join(", "),
                 ));
             } else if compatible {
-                let unresolved = unresolved_references(msg, &graphs);
-                if unresolved.is_empty() {
+                let problems = match default.type_conflicts.get(id) {
+                    Some(conflicts) => vec![format!(
+                        "{}:{}: {id} is not generated — the messages it references need \
+                         different types for the same variable: {}",
+                        msg.file,
+                        msg.line,
+                        conflicts.join("; "),
+                    )],
+                    None => unresolved_references(msg, &graphs),
+                };
+                if problems.is_empty() {
                     common.insert(id.clone());
                 }
-                warnings.extend(unresolved);
+                warnings.extend(problems);
             }
         }
 
@@ -214,7 +224,7 @@ fn describe(incompatibility: &RefsIncompat, at: &str) -> String {
 fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
     // The accessor's arguments. `(Element)` variables aren't among them: they
     // are never passed.
-    let allowed: Vec<&str> = msg.variables.iter().map(|v| v.id.as_str()).collect();
+    let contract = Contract::of(msg);
     let id = &msg.id;
 
     let mut warnings = Vec::new();
@@ -227,7 +237,8 @@ fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
             &id.message,
             id.attribute.as_deref(),
             &translation.pattern_refs,
-            &allowed,
+            &contract.vars,
+            &contract.bool_vars,
         );
         let violations = resolver.into_violations();
         if violations.is_empty() {

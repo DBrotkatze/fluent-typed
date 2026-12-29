@@ -7,6 +7,8 @@ use fluent_syntax::parser::{self, ParserError};
 
 use super::{BuildError, Message};
 use crate::build::LineIndex;
+use crate::build::infer::infer_arguments;
+use crate::build::typed::Id;
 use crate::build::utils::ftl_files;
 use crate::ftl_refs::{Ref, find_refs_and_selectors};
 
@@ -31,6 +33,9 @@ pub struct LangBundle {
     /// attribute's, by `name.attribute`, for checking that a message's
     /// references resolve. The first definition wins.
     pub term_refs: HashMap<String, Vec<Ref>>,
+    /// Messages whose referenced messages disagree on the type of an inferred
+    /// argument, with a description of each conflict.
+    pub type_conflicts: HashMap<Id, Vec<String>>,
 }
 
 impl LangBundle {
@@ -47,7 +52,7 @@ impl LangBundle {
         let mut seen = SeenIds::default();
         let mut errors = Vec::new();
         let mut term_refs = HashMap::new();
-        let messages = to_messages(
+        let mut messages = to_messages(
             &ast,
             deny_duplicate_keys,
             &mut seen,
@@ -59,6 +64,7 @@ impl LangBundle {
         if !errors.is_empty() {
             return Err(BuildError::collapse(errors));
         }
+        let type_conflicts = infer_arguments(&mut messages);
         Ok(LangBundle {
             language_name: lang_name(&ast),
             language_id: lang.to_string(),
@@ -66,6 +72,7 @@ impl LangBundle {
             standalone_comments: standalone_comments(&ast, &lines, &path.display().to_string()),
             ftl: ftl.to_string(),
             term_refs,
+            type_conflicts,
         })
     }
 
@@ -84,6 +91,7 @@ impl LangBundle {
             standalone_comments: Vec::new(),
             ftl: String::new(),
             term_refs: HashMap::new(),
+            type_conflicts: HashMap::new(),
         };
         let mut errors: Vec<BuildError> = Vec::new();
 
@@ -148,6 +156,8 @@ impl LangBundle {
         }
 
         if errors.is_empty() {
+            // Only now: a reference can point into another file.
+            bundle.type_conflicts = infer_arguments(&mut bundle.messages);
             Ok(bundle)
         } else {
             Err(errors)

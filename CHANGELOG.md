@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- An accessor takes the arguments of the messages its message references (#55).
+  With `greeting = Hello, { $name }!` and `welcome = { greeting } Welcome back.`,
+  `msg_welcome("Ada")` is generated, with `name` typed as in `greeting`; it used
+  to be skipped with a warning. Existing signatures don't change: a message's own
+  variables keep their type and come first. If the referenced messages need
+  different types for a variable, the message is skipped with a warning naming
+  both.
+
+### Fixed
+- A `(Bool)` argument used outside a `[true]`/`[false]` selector in a
+  *referenced* message rendered as the text `true` or `false`. The build now skips
+  the accessor with a warning, and `new_external` / `validate_ftl` reject the
+  file, as they already did for the accessor's own message.
+
 ## 0.10.1
 
 ### Upgrading from 0.10.0

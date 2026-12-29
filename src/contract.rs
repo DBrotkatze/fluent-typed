@@ -17,7 +17,9 @@ use fluent_syntax::{ast, parser};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::L10nError;
-use crate::ftl_refs::{Ref, RefKind, RefsIncompat, check_refs, find_refs_and_selectors};
+use crate::ftl_refs::{
+    Ref, RefKind, RefsIncompat, Selector, check_bools, check_refs, find_refs_and_selectors,
+};
 
 /// The functions the runtime registers: fluent-bundle's builtins. Calling any
 /// other function fails to format.
@@ -342,7 +344,8 @@ impl fmt::Display for ContractViolation {
 ///   (transitively) is defined, with no reference cycles;
 /// - every function called is `NUMBER()`, the only one the runtime registers;
 /// - a referenced message uses only variables the accessor passes (it sees the
-///   caller's arguments).
+///   caller's arguments), and Boolean ones only as `[true]` / `[false]`
+///   selectors.
 ///
 /// Contract violations are *collected* — the returned
 /// [`L10nError::Validation`] lists every problem, not just the first — so a
@@ -457,9 +460,21 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
             );
         }
 
-        resolver.check(contract.message, contract.attribute, &refs, contract.vars);
+        resolver.check(
+            contract.message,
+            contract.attribute,
+            &refs,
+            contract.vars,
+            contract.bool_vars,
+        );
     }
-    violations.extend(resolver.into_violations());
+    for violation in resolver.into_violations() {
+        // A misused Boolean is found both in the message's own contract and
+        // through a message that references it.
+        if !violations.contains(&violation) {
+            violations.push(violation);
+        }
+    }
 
     if violations.is_empty() {
         Ok(())
@@ -518,6 +533,9 @@ pub(crate) trait RefGraph {
     /// The references of `message`'s value, or of its `attribute`; `None`
     /// when that pattern isn't defined.
     fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>>;
+    /// The selectors of the same pattern, empty when it isn't defined. Only
+    /// asked for accessors with Boolean arguments.
+    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]>;
     /// Whether `message` is defined at all (with or without a value).
     fn message_exists(&self, message: &str) -> bool;
     /// The references of the term `name` (without `-`), or of its `attribute`;
@@ -536,6 +554,13 @@ impl RefGraph for AstGraph<'_> {
     fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
         let pattern = find_pattern(&self.messages, message, attribute)?;
         Some(Cow::Owned(find_refs_and_selectors(pattern).0))
+    }
+
+    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]> {
+        match find_pattern(&self.messages, message, attribute) {
+            Some(pattern) => Cow::Owned(find_refs_and_selectors(pattern).1),
+            None => Cow::Borrowed(&[]),
+        }
     }
 
     fn message_exists(&self, message: &str) -> bool {
@@ -574,6 +599,7 @@ struct Walk<'s> {
     visited: FxHashSet<String>,
     accessor: String,
     allowed: &'s [&'s str],
+    bool_vars: &'s [&'s str],
 }
 
 impl<'g, G: RefGraph> Resolver<'g, G> {
@@ -588,7 +614,8 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     /// Check the pattern of `message` (or its `attribute`), whose references
     /// are `refs` and whose accessor passes the variables in `allowed`, its
     /// arguments. `(Element)` variables are not arguments: they're never
-    /// passed, so a referenced message can't use them.
+    /// passed, so a referenced message can't use them. `bool_vars` are the
+    /// arguments that are `(Bool)`.
     ///
     /// The pattern's own variables are not checked here; that's [`check_refs`].
     pub(crate) fn check(
@@ -597,6 +624,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         attribute: Option<&str>,
         refs: &[Ref],
         allowed: &[&str],
+        bool_vars: &[&str],
     ) {
         // Nothing to resolve: the common case, kept cheap.
         if refs.iter().all(|r| r.kind == RefKind::Variable) {
@@ -608,6 +636,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             visited: FxHashSet::default(),
             accessor: accessor.clone(),
             allowed,
+            bool_vars,
         };
         self.walk(refs, &accessor, Scope::Accessor, &mut walk);
     }
@@ -730,9 +759,48 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             _ => Scope::ReferencedMessage,
         };
         if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
+            if inner == Scope::ReferencedMessage && !walk.bool_vars.is_empty() {
+                let selectors = graph.message_selectors(id, attribute);
+                self.bools(id, attribute, walk.bool_vars, &refs, &selectors);
+            }
             walk.stack.push(r.name.clone());
             self.walk(&refs, &r.name, inner, walk);
             walk.stack.pop();
+        }
+    }
+
+    /// Report where a referenced message misuses one of the accessor's Boolean
+    /// arguments, which would render as the text "true" or "false".
+    fn bools(
+        &mut self,
+        message: &str,
+        attribute: Option<&str>,
+        bool_vars: &[&str],
+        refs: &[Ref],
+        selectors: &[Selector],
+    ) {
+        for incompat in check_bools(bool_vars, refs, selectors) {
+            let message = message.to_string();
+            let attribute = attribute.map(str::to_string);
+            match incompat {
+                RefsIncompat::BoolSelectorMismatch { variable, found } => {
+                    self.report(ContractViolation::BoolSelectorMismatch {
+                        message,
+                        attribute,
+                        variable,
+                        found,
+                    });
+                }
+                RefsIncompat::BoolReferenceOutsideSelector { variable } => {
+                    self.report(ContractViolation::BoolReferenceOutsideSelector {
+                        message,
+                        attribute,
+                        variable,
+                    });
+                }
+                // `check_bools` only reports the two above.
+                RefsIncompat::UnknownVariable { .. } | RefsIncompat::ElementMismatch { .. } => {}
+            }
         }
     }
 
@@ -762,7 +830,7 @@ enum Scope {
 }
 
 /// Split `name` or `name.attribute`.
-fn split_reference(reference: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_reference(reference: &str) -> (&str, Option<&str>) {
     match reference.split_once('.') {
         Some((name, attribute)) => (name, Some(attribute)),
         None => (reference, None),
@@ -1270,6 +1338,33 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
              unused = { missing } { DATETIME(1) }\n",
         );
         validate_ftl(ftl.as_bytes(), CONTRACTS).unwrap();
+    }
+
+    #[test]
+    fn a_bool_misused_in_a_referenced_message_is_reported_once() {
+        let contract = |message| MessageContract {
+            message,
+            attribute: None,
+            vars: &["on"],
+            bool_vars: &["on"],
+            elements: &[],
+        };
+        // Found through `status` and in `state`'s own contract.
+        let contracts = [contract("status"), contract("state")];
+        let err = validate_ftl(b"status = { state }\nstate = Is { $on }\n", &contracts);
+        let Err(L10nError::Validation { violations }) = err else {
+            panic!("expected a Validation error, got {err:?}");
+        };
+        assert_eq!(
+            violations,
+            [ContractViolation::BoolReferenceOutsideSelector {
+                message: "state".into(),
+                attribute: None,
+                variable: "on".into(),
+            }]
+        );
+        let ok = "status = { state }\nstate = { $on ->\n    [true] on\n   *[false] off\n}\n";
+        validate_ftl(ok.as_bytes(), &contracts).unwrap();
     }
 
     #[test]
