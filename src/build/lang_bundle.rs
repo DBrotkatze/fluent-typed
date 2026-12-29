@@ -10,7 +10,7 @@ use crate::build::LineIndex;
 use crate::build::infer::infer_arguments;
 use crate::build::typed::Id;
 use crate::build::utils::ftl_files;
-use crate::ftl_refs::{Ref, find_refs_and_selectors};
+use crate::ftl_refs::{Ref, Selector, find_refs_and_selectors};
 
 /// A single line of a standalone `#` comment — one that is *not* attached to a
 /// message. Used by the linter to flag type annotations detached from their
@@ -22,6 +22,9 @@ pub struct CommentLine {
     pub text: String,
 }
 
+/// The references and selectors of a term's pattern.
+type TermRefs = (Vec<Ref>, Vec<Selector>);
+
 #[derive(Debug)]
 pub struct LangBundle {
     pub language_name: Option<String>,
@@ -32,10 +35,10 @@ pub struct LangBundle {
     /// Every term's references, by name (without `-`), and every term
     /// attribute's, by `name.attribute`, for checking that a message's
     /// references resolve. The first definition wins.
-    pub term_refs: HashMap<String, Vec<Ref>>,
-    /// Messages whose referenced messages disagree on the type of an inferred
-    /// argument, with a description of each conflict.
-    pub type_conflicts: HashMap<Id, Vec<String>>,
+    pub term_refs: HashMap<String, TermRefs>,
+    /// Messages that can't take the arguments of the messages they reference,
+    /// with a description of each conflict (see `infer_arguments`).
+    pub arg_conflicts: HashMap<Id, Vec<String>>,
 }
 
 impl LangBundle {
@@ -64,7 +67,7 @@ impl LangBundle {
         if !errors.is_empty() {
             return Err(BuildError::collapse(errors));
         }
-        let type_conflicts = infer_arguments(&mut messages);
+        let arg_conflicts = infer_arguments(&mut messages);
         Ok(LangBundle {
             language_name: lang_name(&ast),
             language_id: lang.to_string(),
@@ -72,7 +75,7 @@ impl LangBundle {
             standalone_comments: standalone_comments(&ast, &lines, &path.display().to_string()),
             ftl: ftl.to_string(),
             term_refs,
-            type_conflicts,
+            arg_conflicts,
         })
     }
 
@@ -91,7 +94,7 @@ impl LangBundle {
             standalone_comments: Vec::new(),
             ftl: String::new(),
             term_refs: HashMap::new(),
-            type_conflicts: HashMap::new(),
+            arg_conflicts: HashMap::new(),
         };
         let mut errors: Vec<BuildError> = Vec::new();
 
@@ -157,7 +160,7 @@ impl LangBundle {
 
         if errors.is_empty() {
             // Only now: a reference can point into another file.
-            bundle.type_conflicts = infer_arguments(&mut bundle.messages);
+            bundle.arg_conflicts = infer_arguments(&mut bundle.messages);
             Ok(bundle)
         } else {
             Err(errors)
@@ -231,7 +234,7 @@ fn to_messages(
     ast: &Resource<&str>,
     deny_duplicate_keys: bool,
     seen: &mut SeenIds,
-    term_refs: &mut HashMap<String, Vec<Ref>>,
+    term_refs: &mut HashMap<String, TermRefs>,
     path: &Path,
     lines: &LineIndex,
     errors: &mut Vec<BuildError>,
@@ -255,11 +258,11 @@ fn to_messages(
                     .entry(t.id.name.to_owned())
                     .or_insert_with(|| (path.to_path_buf(), line));
                 if !term_refs.contains_key(t.id.name) {
-                    term_refs.insert(t.id.name.to_owned(), find_refs_and_selectors(&t.value).0);
+                    term_refs.insert(t.id.name.to_owned(), find_refs_and_selectors(&t.value));
                     for a in &t.attributes {
                         term_refs.insert(
                             format!("{}.{}", t.id.name, a.id.name),
-                            find_refs_and_selectors(&a.value).0,
+                            find_refs_and_selectors(&a.value),
                         );
                     }
                 }

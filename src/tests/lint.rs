@@ -1003,7 +1003,7 @@ fn a_concrete_type_wins_over_an_untyped_use() {
         "en",
     );
     assert_eq!(arguments(&en, "both"), ["n: Number"]);
-    assert!(en.type_conflicts.is_empty(), "{:?}", en.type_conflicts);
+    assert!(en.arg_conflicts.is_empty(), "{:?}", en.arg_conflicts);
 }
 
 #[test]
@@ -1019,9 +1019,9 @@ fn conflicting_referenced_types_drop_the_message() {
     assert_eq!(
         analyzed.warnings,
         [
-            "en.ftl:5: message 'both' is not generated — the messages it references need \
-             different types for the same variable: $n is (String) in message 'a' (en.ftl:2) \
-             but (Number) in message 'b' (en.ftl:4)"
+            "en.ftl:5: message 'both' is not generated — the messages it references can't \
+             share its arguments: $n is (String) in message 'a' (en.ftl:2) but (Number) in \
+             message 'b' (en.ftl:4)"
         ],
     );
 }
@@ -1144,4 +1144,57 @@ fn arguments_are_inferred_across_files() {
     .unwrap();
     let bundle = LangBundle::from_folder(std::path::Path::new(en), "en", true).unwrap();
     assert_eq!(arguments(&bundle, "welcome"), ["name: String"]);
+}
+
+#[test]
+fn inferred_arguments_with_one_rust_name_drop_the_message_not_the_build() {
+    // Two inferred variables, and an inferred one against an own one.
+    for caller in ["{ a } { b }", "{ $user_name } { a }"] {
+        let ftl = format!("a = Hi {{ $user-name }}\nb = {{ $user_name }}\ncaller = {caller}\n");
+        let langs = vec![bundle(&ftl, "en.ftl", "en")];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")));
+        assert_eq!(analyzed.warnings.len(), 1, "{:?}", analyzed.warnings);
+        assert!(
+            analyzed.warnings[0].contains("both become the parameter `user_name`"),
+            "{:?}",
+            analyzed.warnings
+        );
+        build_at("infer-param-clash", LintLevel::Warn, &ftl)
+            .expect("a clash between inferred arguments must not fail the build");
+    }
+}
+
+#[test]
+fn an_unused_duplicate_does_not_drop_the_first_definition() {
+    let ftl = "both = Hi\n# $n (String)\na = { $n }\n# $n (Number)\nb = { $n }\n\
+               both = { a } { b }\n";
+    let langs = vec![LangBundle::from_ftl(ftl, "en.ftl", "en", false).unwrap()];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(analyzed.common.contains(&Id::new_msg("both")));
+    assert!(analyzed.warnings.is_empty(), "{:?}", analyzed.warnings);
+}
+
+#[test]
+fn an_element_gap_is_not_filled_by_an_inferred_argument() {
+    for caller in ["{ notice } { help }", "{ help } { notice }"] {
+        let langs = vec![bundle(
+            &format!(
+                "# $icon (Element)\nnotice = See {{ $icon }}\nhelp = Click {{ $icon }}\n\
+                 caller = {caller}\n"
+            ),
+            "en.ftl",
+            "en",
+        )];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        assert!(!analyzed.common.contains(&Id::new_msg("caller")));
+        assert_eq!(
+            analyzed.warnings,
+            [
+                "en.ftl:4: message 'caller' is not generated — the messages it references \
+                 can't share its arguments: $icon is (Element) in message 'notice' (en.ftl:2) \
+                 but an argument in message 'help' (en.ftl:3)"
+            ],
+        );
+    }
 }

@@ -12,7 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::build::typed::{Id, Message, RefKind, VarType, Variable};
+use crate::build::r#gen::param_name;
+use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType, Variable};
 use crate::contract::split_reference;
 
 /// Messages by `(message, attribute)`.
@@ -61,8 +62,9 @@ pub(crate) fn referenced_messages<'b>(msg: &'b Message, by_id: &ById<'b>) -> Vec
 /// references use. A message's own variables, and so the accessors that don't
 /// need inference, are left as they are.
 ///
-/// Returns, by message, a description of each inferred variable whose type the
-/// referenced messages disagree on.
+/// Returns, by message, a description of each inferred variable that can't be
+/// one argument: the referenced messages disagree on its type, one of them has
+/// it as an `(Element)` gap, or its parameter name is already taken.
 pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<String>> {
     let mut conflicts: HashMap<Id, Vec<String>> = HashMap::new();
     let mut inferred: Vec<(usize, Vec<Variable>)> = Vec::new();
@@ -75,9 +77,15 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
 
     let by_id = index(messages);
     for (idx, msg) in messages.iter().enumerate().filter(|(_, m)| references(m)) {
+        // Only the first definition of a duplicated key is generated.
+        if !std::ptr::eq(by_id[&msg.id.key()], msg) {
+            continue;
+        }
+        let sources = referenced_messages(msg, &by_id);
+        let mut clashes = Vec::new();
         // Each inferred variable, with the message that decided its type.
-        let mut vars: Vec<(Variable, &Message)> = Vec::new();
-        for source in referenced_messages(msg, &by_id) {
+        let mut vars: Vec<(&Variable, &Message)> = Vec::new();
+        for &source in &sources {
             for var in &source.variables {
                 // Covers its `(Element)` variables too: they are gaps, never
                 // passed, so they can't double as arguments.
@@ -85,27 +93,61 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
                     continue;
                 }
                 match vars.iter_mut().find(|(v, _)| v.id == var.id) {
-                    None => vars.push((var.clone(), source)),
-                    Some(known) if known.0.typ == VarType::Any => *known = (var.clone(), source),
+                    None => vars.push((var, source)),
+                    Some(known) if known.0.typ == VarType::Any => *known = (var, source),
                     Some((known, decided_by)) => {
                         if var.typ != VarType::Any && var.typ != known.typ {
-                            conflicts.entry(msg.id.clone()).or_default().push(format!(
-                                "${} is ({:?}) in {} ({}) but ({:?}) in {} ({})",
+                            clashes.push(format!(
+                                "${} is ({:?}) in {} but ({:?}) in {}",
                                 var.id,
                                 known.typ,
-                                decided_by.id,
-                                decided_by.location(),
+                                describe(decided_by),
                                 var.typ,
-                                source.id,
-                                source.location(),
+                                describe(source),
                             ));
                         }
                     }
                 }
             }
         }
+
+        for (i, (var, source)) in vars.iter().enumerate() {
+            // Passing the variable would fill the gap with text.
+            let gap = sources.iter().find(|m| {
+                m.elements
+                    .iter()
+                    .any(|e| e.kind == ElementKind::Variable && e.name == var.id)
+            });
+            if let Some(gap) = gap {
+                clashes.push(format!(
+                    "${} is (Element) in {} but an argument in {}",
+                    var.id,
+                    describe(gap),
+                    describe(source),
+                ));
+            }
+            // `$user-name` and `$user_name` are one Rust name.
+            let name = param_name(var);
+            let own = msg.variables.iter().map(|v| (v, msg));
+            let taken = own
+                .chain(vars[..i].iter().copied())
+                .find(|(v, _)| param_name(v) == name);
+            if let Some((other, other_source)) = taken {
+                clashes.push(format!(
+                    "${} in {} and ${} in {} both become the parameter `{name}`",
+                    other.id,
+                    describe(other_source),
+                    var.id,
+                    describe(source),
+                ));
+            }
+        }
+
+        if !clashes.is_empty() {
+            conflicts.insert(msg.id.clone(), clashes);
+        }
         if !vars.is_empty() {
-            inferred.push((idx, vars.into_iter().map(|(v, _)| v).collect()));
+            inferred.push((idx, vars.into_iter().map(|(v, _)| v.clone()).collect()));
         }
     }
 
@@ -113,4 +155,8 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
         messages[idx].variables.extend(vars);
     }
     conflicts
+}
+
+fn describe(msg: &Message) -> String {
+    format!("{} ({})", msg.id, msg.location())
 }

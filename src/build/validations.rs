@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::build::LangBundle;
 use crate::build::infer::{ById, index};
-use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, VarType};
+use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType};
 use crate::contract::{PatternRefs, RefGraph, Resolver, render_elements};
 use crate::ftl_refs::{RefsIncompat, check_refs};
 
@@ -38,12 +38,15 @@ impl RefGraph for BuildGraph<'_> {
         self.lang.messages.iter().any(|m| m.id.message == message)
     }
 
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
-        let refs = match attribute {
+    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
+        let (refs, selectors) = match attribute {
             Some(a) => self.lang.term_refs.get(&format!("{name}.{a}"))?,
             None => self.lang.term_refs.get(name)?,
         };
-        Some(Cow::Borrowed(refs.as_slice()))
+        Some((
+            Cow::Borrowed(refs.as_slice()),
+            Cow::Borrowed(selectors.as_slice()),
+        ))
     }
 }
 
@@ -159,10 +162,10 @@ impl Analyzed {
                     missing_in.join(", "),
                 ));
             } else if compatible {
-                let problems = match default.type_conflicts.get(id) {
+                let problems = match default.arg_conflicts.get(id) {
                     Some(conflicts) => vec![format!(
-                        "{}: {id} is not generated — the messages it references need \
-                         different types for the same variable: {}",
+                        "{}: {id} is not generated — the messages it references \
+                         can't share its arguments: {}",
                         msg.location(),
                         conflicts.join("; "),
                     )],

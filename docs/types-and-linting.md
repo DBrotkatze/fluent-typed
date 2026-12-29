@@ -103,9 +103,9 @@ welcome-back = { salutation } It's been { NUMBER($days) } days.
 strs.msg_welcome_back(3, "Ada"); // its own variables first, then the referenced ones
 ```
 
-Write the type comment on the message that uses the variable. If two referenced
-messages need different types for the same variable, the accessor isn't generated and
-a warning names both.
+Write the type comment on the message that uses the variable. If the referenced
+messages can't share an argument, for example because they need different types for the
+same variable, the accessor isn't generated and a warning names both.
 
 ## Linting
 

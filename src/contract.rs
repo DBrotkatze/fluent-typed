@@ -102,9 +102,9 @@ pub enum ContractViolation {
         found: Vec<String>,
     },
     /// A Boolean variable's selector does not contain exactly `[true]` and
-    /// `[false]` branches.
+    /// `[false]` branches, or, in a referenced message or term, neither.
     BoolSelectorMismatch {
-        /// The message id.
+        /// The message id, or `-term` when it's in a term.
         message: String,
         /// The attribute, for an attribute accessor.
         attribute: Option<String>,
@@ -116,7 +116,7 @@ pub enum ContractViolation {
     /// A Boolean variable is referenced outside its selector, which would
     /// render its encoded `true` / `false` string directly.
     BoolReferenceOutsideSelector {
-        /// The message id.
+        /// The message id, or `-term` when it's in a term.
         message: String,
         /// The attribute, for an attribute accessor.
         attribute: Option<String>,
@@ -217,10 +217,7 @@ impl fmt::Display for ContractViolation {
                 attribute,
                 variable,
             } => {
-                match attribute {
-                    Some(a) => write!(f, "attribute '{a}' of message '{message}'")?,
-                    None => write!(f, "message '{message}'")?,
-                }
+                write_owner(f, message, attribute.as_deref())?;
                 write!(f, " references unknown variable '${variable}'")
             }
             Self::ElementMismatch {
@@ -239,10 +236,7 @@ impl fmt::Display for ContractViolation {
                 variable,
                 found,
             } => {
-                match attribute {
-                    Some(a) => write!(f, "attribute '{a}' of message '{message}'")?,
-                    None => write!(f, "message '{message}'")?,
-                }
+                write_owner(f, message, attribute.as_deref())?;
                 write!(
                     f,
                     " has Boolean selector ${variable} with keys [{}]; expected [true, false]",
@@ -254,10 +248,7 @@ impl fmt::Display for ContractViolation {
                 attribute,
                 variable,
             } => {
-                match attribute {
-                    Some(a) => write!(f, "attribute '{a}' of message '{message}'")?,
-                    None => write!(f, "message '{message}'")?,
-                }
+                write_owner(f, message, attribute.as_deref())?;
                 write!(
                     f,
                     " references Boolean variable '${variable}' outside a [true]/[false] selector",
@@ -327,6 +318,19 @@ impl fmt::Display for ContractViolation {
     }
 }
 
+/// Write whose pattern a violation is in: a message, or a term (`-term`).
+fn write_owner(f: &mut fmt::Formatter<'_>, owner: &str, attribute: Option<&str>) -> fmt::Result {
+    let kind = if owner.starts_with('-') {
+        "term"
+    } else {
+        "message"
+    };
+    match attribute {
+        Some(a) => write!(f, "attribute '{a}' of {kind} '{owner}'"),
+        None => write!(f, "{kind} '{owner}'"),
+    }
+}
+
 /// Validate external `.ftl` bytes against the compiled message contracts.
 ///
 /// This is the check behind the generated `L10nLanguage::new_external`. It
@@ -344,8 +348,8 @@ impl fmt::Display for ContractViolation {
 ///   (transitively) is defined, with no reference cycles;
 /// - every function called is `NUMBER()`, the only one the runtime registers;
 /// - a referenced message uses only variables the accessor passes (it sees the
-///   caller's arguments), and Boolean ones only as `[true]` / `[false]`
-///   selectors.
+///   caller's arguments), and Boolean ones only as selectors with a `[true]` or
+///   `[false]` variant.
 ///
 /// Contract violations are *collected* — the returned
 /// [`L10nError::Validation`] lists every problem, not just the first — so a
@@ -545,9 +549,9 @@ pub(crate) trait RefGraph {
     fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>>;
     /// Whether `message` is defined at all (with or without a value).
     fn message_exists(&self, message: &str) -> bool;
-    /// The references of the term `name` (without `-`), or of its `attribute`;
-    /// `None` when that pattern isn't defined.
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>>;
+    /// The references and selectors of the term `name` (without `-`), or of its
+    /// `attribute`; `None` when that pattern isn't defined.
+    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>>;
 }
 
 /// A [`RefGraph`] over a parsed resource, as [`validate_ftl`] has. References
@@ -568,13 +572,14 @@ impl RefGraph for AstGraph<'_> {
         self.messages.contains_key(message)
     }
 
-    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
+    fn term_refs(&self, name: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
         let term = self.terms.get(name)?;
         let pattern = match attribute {
             Some(a) => &term.attributes.iter().find(|x| x.id.name == a)?.value,
             None => &term.value,
         };
-        Some(Cow::Owned(find_refs_and_selectors(pattern).0))
+        let (refs, selectors) = find_refs_and_selectors(pattern);
+        Some((Cow::Owned(refs), Cow::Owned(selectors)))
     }
 }
 
@@ -696,7 +701,15 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                     self.term(r, origin, walk);
                     after_nested_term = true;
                 }
-                RefKind::Message => self.message(r, origin, scope, walk),
+                RefKind::Message => {
+                    let sees_accessor = scope != Scope::Term || after_nested_term;
+                    let inner = if sees_accessor {
+                        Scope::ReferencedMessage
+                    } else {
+                        Scope::Term
+                    };
+                    self.message(r, origin, inner, walk);
+                }
             }
         }
     }
@@ -704,7 +717,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     fn term(&mut self, r: &Ref, origin: &str, walk: &mut Walk<'_>) {
         let (name, attribute) = split_reference(&r.name);
         let graph = self.graph;
-        let Some(refs) = graph.term_refs(name, attribute) else {
+        let Some((refs, selectors)) = graph.term_refs(name, attribute) else {
             let violation = if attribute.is_some() && graph.term_refs(name, None).is_some() {
                 ContractViolation::UnknownTermAttribute {
                     reference: format!("-{}", r.name),
@@ -727,12 +740,15 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         // arguments (see `TermVariableAfterNestedTerm`).
         if walk.visited.insert(key.clone()) {
             walk.stack.push(key.clone());
+            self.bools(&refs, &selectors, &key, Scope::Term, walk);
             self.walk(&refs, &key, Scope::Term, walk);
             walk.stack.pop();
         }
     }
 
-    fn message(&mut self, r: &Ref, origin: &str, scope: Scope, walk: &mut Walk<'_>) {
+    /// Check a reference to a message, resolved in the scope `inner`: the
+    /// accessor's arguments, or those of the term it's referenced from.
+    fn message(&mut self, r: &Ref, origin: &str, inner: Scope, walk: &mut Walk<'_>) {
         let (id, attribute) = split_reference(&r.name);
         let graph = self.graph;
         let Some((refs, selectors)) = graph.message_refs(id, attribute) else {
@@ -753,23 +769,53 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         if self.enter_cycle(&r.name, walk) {
             return;
         }
-        // Inside a term, a message reference is resolved in the term's scope,
-        // not the accessor's, so its variables aren't checked.
-        let inner = match scope {
-            Scope::Term => Scope::Term,
-            _ => Scope::ReferencedMessage,
-        };
         if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
-            // It sees the accessor's arguments, so a misused Boolean would
-            // render as the text "true" or "false".
-            if inner == Scope::ReferencedMessage {
-                for incompat in check_bools(walk.bool_vars, &refs, &selectors) {
-                    self.report(to_violation(id, attribute, incompat));
-                }
-            }
+            self.bools(&refs, &selectors, &r.name, inner, walk);
             walk.stack.push(r.name.clone());
             self.walk(&refs, &r.name, inner, walk);
             walk.stack.pop();
+        }
+    }
+
+    /// Report where the pattern of `origin` misuses one of the accessor's
+    /// Boolean arguments: as text it would render "true" or "false", and a
+    /// selector with neither key would always pick its default. One key is
+    /// enough, since the default then covers the other value.
+    fn bools(
+        &mut self,
+        refs: &[Ref],
+        selectors: &[Selector],
+        origin: &str,
+        scope: Scope,
+        walk: &Walk<'_>,
+    ) {
+        // A term sees the accessor's arguments only after a nested term (see
+        // `walk`).
+        let seen = match scope {
+            Scope::Term => {
+                let is_term = |r: &Ref| matches!(r.kind, RefKind::Term | RefKind::TermAttribute);
+                let nested = refs.iter().position(is_term).unwrap_or(refs.len());
+                &refs[nested..]
+            }
+            Scope::Accessor | Scope::ReferencedMessage => refs,
+        };
+        let bool_vars: Vec<&str> = walk
+            .bool_vars
+            .iter()
+            .copied()
+            .filter(|v| {
+                seen.iter()
+                    .any(|r| r.kind == RefKind::Variable && r.name == *v)
+            })
+            .collect();
+        let (name, attribute) = split_reference(origin);
+        for incompat in check_bools(&bool_vars, refs, selectors) {
+            if let RefsIncompat::BoolSelectorMismatch { found, .. } = &incompat
+                && found.iter().any(|key| key == "true" || key == "false")
+            {
+                continue;
+            }
+            self.report(to_violation(name, attribute, incompat));
         }
     }
 
@@ -1334,6 +1380,92 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
         );
         let ok = "status = { state }\nstate = { $on ->\n    [true] on\n   *[false] off\n}\n";
         validate_ftl(ok.as_bytes(), &contracts).unwrap();
+    }
+
+    /// The violations of a `status` accessor with the `(Bool)` argument `$on`.
+    fn bool_violations(ftl: &str) -> Vec<ContractViolation> {
+        let contract = MessageContract {
+            message: "status",
+            attribute: None,
+            vars: &["on"],
+            bool_vars: &["on"],
+            elements: &[],
+        };
+        match validate_ftl(ftl.as_bytes(), &[contract]) {
+            Ok(()) => vec![],
+            Err(L10nError::Validation { violations }) => violations,
+            Err(other) => panic!("expected a Validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bool_after_a_nested_term_must_be_a_selector() {
+        // After `-n`, fluent-bundle looks `$on` up in the accessor's arguments.
+        let outside = |message: &str| {
+            vec![ContractViolation::BoolReferenceOutsideSelector {
+                message: message.into(),
+                attribute: None,
+                variable: "on".into(),
+            }]
+        };
+        let found = bool_violations("status = { -t }\n-n = N\n-t = { -n } { $on }\n");
+        assert_eq!(found, outside("-t"));
+        assert!(
+            found[0].to_string().starts_with("term '-t' "),
+            "{}",
+            found[0]
+        );
+        // Also through a message the term references.
+        assert_eq!(
+            bool_violations("status = { -t }\n-n = N\n-t = { -n } { m }\nm = { $on }\n"),
+            outside("m"),
+        );
+        // Before `-n` it's the term's own argument, and a selector is fine.
+        for t in [
+            "{ $on } { -n }",
+            "{ -n } { $on ->\n    [true] on\n   *[false] off\n}",
+        ] {
+            let ftl = format!("status = {{ -t }}\n-n = N\n-t = {t}\n");
+            assert_eq!(bool_violations(&ftl), [], "{t}");
+        }
+    }
+
+    #[test]
+    fn a_message_after_a_nested_term_sees_the_accessors_arguments() {
+        let ftl = "status = { -t(x: 1) }\n-n = N\n-t = { -n } { m }\nm = { $x }\n";
+        // Formatting really fails, so rejecting it is right.
+        let bundle = crate::prelude::L10nBundle::new("en", ftl).unwrap();
+        assert!(bundle.msg("status", None).is_err());
+        assert_eq!(
+            bool_violations(ftl),
+            [ContractViolation::UnknownVariableInReference {
+                message: "status".into(),
+                reference: "m".into(),
+                variable: "x".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_referenced_bool_selector_needs_only_one_of_the_keys() {
+        let with_keys = |a: &str, b: &str| {
+            bool_violations(&format!(
+                "status = {{ state }}\nstate = {{ $on ->\n    [{a}] A\n   *[{b}] B\n}}\n"
+            ))
+        };
+        // The default variant covers the other value.
+        assert_eq!(with_keys("true", "other"), []);
+        assert_eq!(with_keys("off", "false"), []);
+        // Neither value ever matches: always the default.
+        assert_eq!(
+            with_keys("yes", "no"),
+            [ContractViolation::BoolSelectorMismatch {
+                message: "state".into(),
+                attribute: None,
+                variable: "on".into(),
+                found: vec!["yes".into(), "no".into()],
+            }]
+        );
     }
 
     #[test]
