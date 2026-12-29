@@ -19,6 +19,9 @@ pub struct Ref {
     /// `message.attribute` (message ids can't contain `.`).
     pub name: String,
     pub kind: RefKind,
+    /// Whether a term may have been resolved earlier in the pattern (in the
+    /// same select variant, or before the select). See [`Collector`].
+    pub after_term: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
@@ -39,6 +42,8 @@ pub enum RefKind {
 pub struct Selector {
     pub variable: String,
     pub keys: Vec<String>,
+    /// As for [`Ref::after_term`].
+    pub after_term: bool,
 }
 
 impl Selector {
@@ -63,13 +68,27 @@ pub fn find_refs_and_selectors(pattern: &ast::Pattern<&str>) -> (Vec<Ref>, Vec<S
     (collector.refs, collector.selectors)
 }
 
+/// Collects references while tracking whether a term has been resolved.
+///
+/// That matters inside a term: fluent-bundle forgets the term's own arguments
+/// once a nested term has been resolved, and looks later variables up in the
+/// accessor's arguments.
 #[derive(Default)]
 struct Collector {
     refs: Vec<Ref>,
     selectors: Vec<Selector>,
+    after_term: bool,
 }
 
 impl Collector {
+    fn push(&mut self, name: String, kind: RefKind) {
+        self.refs.push(Ref {
+            name,
+            kind,
+            after_term: self.after_term,
+        });
+    }
+
     fn pattern(&mut self, pattern: &ast::Pattern<&str>) {
         for element in &pattern.elements {
             if let ast::PatternElement::Placeable { expression } = element {
@@ -92,55 +111,55 @@ impl Collector {
                                 ast::VariantKey::NumberLiteral { value } => value.to_owned(),
                             })
                             .collect(),
+                        after_term: self.after_term,
                     });
                 }
                 self.inline(selector);
+                // Only one variant is resolved, so a term in one doesn't
+                // affect the others, but may affect what follows the select.
+                let before = self.after_term;
+                let mut after = before;
                 for variant in variants {
+                    self.after_term = before;
                     self.pattern(&variant.value);
+                    after |= self.after_term;
                 }
+                self.after_term = after;
             }
         }
     }
 
     fn inline(&mut self, inline: &ast::InlineExpression<&str>) {
         match inline {
-            ast::InlineExpression::VariableReference { id } => self.refs.push(Ref {
-                name: id.name.to_owned(),
-                kind: RefKind::Variable,
-            }),
+            ast::InlineExpression::VariableReference { id } => {
+                self.push(id.name.to_owned(), RefKind::Variable)
+            }
             ast::InlineExpression::TermReference {
                 id,
                 attribute,
                 arguments,
             } => {
-                self.refs.push(match attribute {
-                    Some(a) => Ref {
-                        name: format!("{}.{}", id.name, a.name),
-                        kind: RefKind::TermAttribute,
-                    },
-                    None => Ref {
-                        name: id.name.to_owned(),
-                        kind: RefKind::Term,
-                    },
-                });
+                match attribute {
+                    Some(a) => self.push(format!("{}.{}", id.name, a.name), RefKind::TermAttribute),
+                    None => self.push(id.name.to_owned(), RefKind::Term),
+                }
+                // The arguments are resolved before the term itself.
                 if let Some(arguments) = arguments {
                     self.call_arguments(arguments);
                 }
+                self.after_term = true;
             }
             ast::InlineExpression::FunctionReference { id, arguments } => {
-                self.refs.push(Ref {
-                    name: id.name.to_owned(),
-                    kind: RefKind::Function,
-                });
+                self.push(id.name.to_owned(), RefKind::Function);
                 self.call_arguments(arguments)
             }
-            ast::InlineExpression::MessageReference { id, attribute } => self.refs.push(Ref {
-                name: match attribute {
+            ast::InlineExpression::MessageReference { id, attribute } => {
+                let name = match attribute {
                     Some(a) => format!("{}.{}", id.name, a.name),
                     None => id.name.to_owned(),
-                },
-                kind: RefKind::Message,
-            }),
+                };
+                self.push(name, RefKind::Message);
+            }
             ast::InlineExpression::Placeable { expression } => self.expression(expression),
             ast::InlineExpression::StringLiteral { .. }
             | ast::InlineExpression::NumberLiteral { .. } => {}

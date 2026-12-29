@@ -1198,3 +1198,70 @@ fn an_element_gap_is_not_filled_by_an_inferred_argument() {
         );
     }
 }
+
+#[test]
+fn an_element_gap_reached_through_a_term_is_not_filled() {
+    // After `-n`, `notice` sees the accessor's arguments.
+    let langs = vec![bundle(
+        "# $icon (Element)\nnotice = See { $icon }\nhelp = Click { $icon }\n-n = N\n\
+         -t = { -n } { notice }\nstatus = { help } { -t }\n",
+        "en.ftl",
+        "en",
+    )];
+    let analyzed = Analyzed::from(&langs, &langs[0]);
+    assert!(!analyzed.common.contains(&Id::new_msg("status")));
+    assert_eq!(
+        analyzed.warnings,
+        [
+            "en.ftl:6: message 'status' is not generated — the 'en' translation references \
+             messages that can't share its arguments: $icon is (Element) in message 'notice' \
+             (en.ftl:2) but an argument of message 'status' (en.ftl:6)"
+        ],
+    );
+}
+
+#[test]
+fn a_translations_own_references_must_fit_the_inferred_arguments() {
+    let analyze = |en: &str, fr: &str| {
+        let langs = vec![bundle(en, "en.ftl", "en"), bundle(fr, "fr.ftl", "fr")];
+        let analyzed = Analyzed::from(&langs, &langs[0]);
+        let generated = analyzed.common.contains(&Id::new_msg("status"));
+        (generated, analyzed.warnings)
+    };
+
+    // French also references `notice`, where `$icon` is a gap.
+    let (generated, warnings) = analyze(
+        "# $icon (Element)\nnotice = See { $icon }\nhelp = Click { $icon }\nstatus = { help }\n",
+        "notice = Voir { $icon }\nhelp = Cliquez { $icon }\nstatus = { help } { notice }\n",
+    );
+    assert!(!generated);
+    assert_eq!(
+        warnings,
+        [
+            "fr.ftl:3: message 'status' is not generated — the 'fr' translation references \
+             messages that can't share its arguments: $icon is (Element) in message 'notice' \
+             (en.ftl:2) but an argument of message 'status' (en.ftl:4)"
+        ],
+    );
+
+    // French also references `b`, which needs another type.
+    let types = |b: &str, status: &str| {
+        analyze(
+            &format!("# $n (String)\na = {{ $n }}\nb = {b}\nstatus = {status}\n"),
+            &format!("a = {{ $n }}\nb = {b}\nstatus = {{ a }} {{ b }}\n"),
+        )
+    };
+    let (generated, warnings) = types("{ NUMBER($n) }", "{ a }");
+    assert!(!generated);
+    assert!(
+        warnings[0].contains(
+            "$n is (Number) in message 'b' (en.ftl:3) but (String) in message 'status' (en.ftl:4)"
+        ),
+        "{warnings:?}"
+    );
+    // An untyped use fits any argument.
+    assert_eq!(types("{ $n }", "{ a }"), (true, vec![]));
+    // A message's own variable isn't checked: it was generated before
+    // inference existed.
+    assert_eq!(types("{ NUMBER($n) }", "{ $n }"), (true, vec![]));
+}

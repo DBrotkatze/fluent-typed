@@ -72,6 +72,7 @@ fn typed() {
             pattern_refs: vec![Ref {
                 name: "first-name".to_string(),
                 kind: RefKind::Variable,
+                after_term: false,
             }],
             selectors: vec![],
             file: String::new(),

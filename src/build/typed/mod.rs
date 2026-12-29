@@ -44,6 +44,18 @@ impl Message {
             .any(|r| r.kind == RefKind::Variable && r.name == name)
     }
 
+    /// Whether `$name` is an `(Element)` gap in the pattern.
+    pub fn has_gap(&self, name: &str) -> bool {
+        self.elements
+            .iter()
+            .any(|e| e.kind == ElementKind::Variable && e.name == name)
+    }
+
+    /// The message's id and location, for diagnostics.
+    pub fn describe(&self) -> String {
+        format!("{} ({})", self.id, self.location())
+    }
+
     /// Where the message is defined, as `file:line`.
     pub fn location(&self) -> String {
         format!("{}:{}", self.file, self.line)

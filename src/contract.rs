@@ -595,6 +595,8 @@ pub(crate) struct Resolver<'g, G: RefGraph> {
     graph: &'g G,
     violations: Vec<ContractViolation>,
     reported: FxHashSet<ContractViolation>,
+    /// See [`Resolver::sees_arguments`].
+    sees_arguments: Vec<String>,
 }
 
 /// Where a walk is: the entries on the current reference path (for cycle
@@ -614,6 +616,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             graph,
             violations: Vec::new(),
             reported: FxHashSet::default(),
+            sees_arguments: Vec::new(),
         }
     }
 
@@ -647,6 +650,13 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         self.walk(refs, &accessor, Scope::Accessor, &mut walk);
     }
 
+    /// The messages found to be formatted with the accessor's arguments, as
+    /// `message` or `message.attribute`: the ones it references, except from
+    /// inside a term that still has its own arguments.
+    pub(crate) fn sees_arguments(&self) -> &[String] {
+        &self.sees_arguments
+    }
+
     pub(crate) fn into_violations(self) -> Vec<ContractViolation> {
         self.violations
     }
@@ -658,11 +668,6 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     }
 
     fn walk(&mut self, refs: &[Ref], origin: &str, scope: Scope, walk: &mut Walk<'_>) {
-        // Inside a term, fluent-bundle forgets the term's own arguments once a
-        // nested term has been resolved, and looks later variables up in the
-        // accessor's arguments. Refs are in document order, so this tracks
-        // "after a nested term" (conservatively across select variants).
-        let mut after_nested_term = false;
         for r in refs {
             match r.kind {
                 RefKind::Function => {
@@ -687,7 +692,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                         }
                         // Before a nested term, a term's variable is its own
                         // argument; if missing it renders as `{$x}`, no panic.
-                        Scope::Term if after_nested_term && !passed => {
+                        Scope::Term if r.after_term && !passed => {
                             self.report(ContractViolation::TermVariableAfterNestedTerm {
                                 term: origin.to_string(),
                                 variable: r.name.clone(),
@@ -699,10 +704,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
                 }
                 RefKind::Term | RefKind::TermAttribute => {
                     self.term(r, origin, walk);
-                    after_nested_term = true;
                 }
                 RefKind::Message => {
-                    let sees_accessor = scope != Scope::Term || after_nested_term;
+                    let sees_accessor = scope != Scope::Term || r.after_term;
                     let inner = if sees_accessor {
                         Scope::ReferencedMessage
                     } else {
@@ -770,6 +774,9 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             return;
         }
         if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
+            if inner == Scope::ReferencedMessage {
+                self.sees_arguments.push(r.name.clone());
+            }
             self.bools(&refs, &selectors, &r.name, inner, walk);
             walk.stack.push(r.name.clone());
             self.walk(&refs, &r.name, inner, walk);
@@ -789,27 +796,23 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
         scope: Scope,
         walk: &Walk<'_>,
     ) {
-        // A term sees the accessor's arguments only after a nested term (see
-        // `walk`).
-        let seen = match scope {
-            Scope::Term => {
-                let is_term = |r: &Ref| matches!(r.kind, RefKind::Term | RefKind::TermAttribute);
-                let nested = refs.iter().position(is_term).unwrap_or(refs.len());
-                &refs[nested..]
-            }
-            Scope::Accessor | Scope::ReferencedMessage => refs,
-        };
-        let bool_vars: Vec<&str> = walk
-            .bool_vars
+        if walk.bool_vars.is_empty() {
+            return;
+        }
+        // A term's own arguments apply until a nested term is resolved.
+        let sees_accessor = |after_term: bool| scope != Scope::Term || after_term;
+        let refs: Vec<Ref> = refs
             .iter()
-            .copied()
-            .filter(|v| {
-                seen.iter()
-                    .any(|r| r.kind == RefKind::Variable && r.name == *v)
-            })
+            .filter(|r| sees_accessor(r.after_term))
+            .cloned()
+            .collect();
+        let selectors: Vec<Selector> = selectors
+            .iter()
+            .filter(|s| sees_accessor(s.after_term))
+            .cloned()
             .collect();
         let (name, attribute) = split_reference(origin);
-        for incompat in check_bools(&bool_vars, refs, selectors) {
+        for incompat in check_bools(walk.bool_vars, &refs, &selectors) {
             if let RefsIncompat::BoolSelectorMismatch { found, .. } = &incompat
                 && found.iter().any(|key| key == "true" || key == "false")
             {
@@ -1444,6 +1447,32 @@ notice = { $icon } Du har { $count } olästa, se { -privacy-link }.
                 variable: "x".into(),
             }]
         );
+    }
+
+    #[test]
+    fn a_nested_term_only_affects_what_follows_it_in_its_own_variant() {
+        // `m` is reached without resolving `-n`, so it sees the term's `$x`.
+        let ftl = "status = { -t(c: \"b\", x: \"X\") }\n-n = N\nm = { $x }\n\
+                   -t = { $c ->\n    [a] { -n }\n   *[b] { m }\n}\n";
+        let bundle = crate::prelude::L10nBundle::new_without_isolation("en", ftl).unwrap();
+        assert_eq!(bundle.msg("status", None).unwrap(), "X");
+        assert_eq!(bool_violations(ftl), []);
+
+        // After the whole select, `-n` may have been resolved.
+        let after = ftl.replace("*[b] { m }\n}", "*[b] b\n} { m }");
+        assert_eq!(bool_violations(&after).len(), 1);
+    }
+
+    #[test]
+    fn a_term_may_use_its_own_variable_before_a_nested_term() {
+        // The first `$on` is the term's own, the second the accessor's.
+        let ftl = "status = { -t(on: \"own\") }\n-n = N\n\
+                   -t = { $on } { -n } { $on ->\n    [true] on\n   *[false] off\n}\n";
+        let bundle = crate::prelude::L10nBundle::new_without_isolation("en", ftl).unwrap();
+        let mut args = crate::prelude::FluentArgs::new();
+        args.set("on", "true");
+        assert_eq!(bundle.msg("status", Some(args)).unwrap(), "own N on");
+        assert_eq!(bool_violations(ftl), []);
     }
 
     #[test]

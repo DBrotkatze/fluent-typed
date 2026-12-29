@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use crate::build::LangBundle;
 use crate::build::infer::{ById, index};
 use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType};
-use crate::contract::{PatternRefs, RefGraph, Resolver, render_elements};
+use crate::contract::{PatternRefs, RefGraph, Resolver, render_elements, split_reference};
 use crate::ftl_refs::{RefsIncompat, check_refs};
 
 /// The build's [`RefGraph`] for one locale: the references collected while
@@ -125,6 +125,7 @@ impl Analyzed {
             .filter(|g| g.lang.language_id != default.language_id)
             .collect();
 
+        let default_by_id = index(&default.messages);
         let mut common = HashSet::new();
         let mut warnings = Vec::new();
 
@@ -169,7 +170,7 @@ impl Analyzed {
                         msg.location(),
                         conflicts.join("; "),
                     )],
-                    None => unresolved_references(msg, &contract, &graphs),
+                    None => unresolved_references(msg, &contract, &graphs, &default_by_id),
                 };
                 if problems.is_empty() {
                     common.insert(id.clone());
@@ -213,9 +214,15 @@ fn describe(incompatibility: &RefsIncompat, at: &str) -> String {
 
 /// Check, in every locale, that everything `msg`'s pattern references
 /// resolves — the same check [`validate_ftl`](crate::validate_ftl) runs on
-/// external translations. Returns one warning per locale with a problem,
+/// external translations — and fits the types and `(Element)` gaps of the
+/// default locale (`default_by_id`). Returns one warning per locale with a problem,
 /// starting with that locale's `file:line` and naming every problem found.
-fn unresolved_references(msg: &Message, contract: &Contract, graphs: &[BuildGraph]) -> Vec<String> {
+fn unresolved_references(
+    msg: &Message,
+    contract: &Contract,
+    graphs: &[BuildGraph],
+    default_by_id: &ById,
+) -> Vec<String> {
     let id = &msg.id;
 
     let mut warnings = Vec::new();
@@ -232,8 +239,18 @@ fn unresolved_references(msg: &Message, contract: &Contract, graphs: &[BuildGrap
             &contract.vars,
             &contract.bool_vars,
         );
+        let clashes = argument_clashes(msg, resolver.sees_arguments(), graph, default_by_id);
         let violations = resolver.into_violations();
         if violations.is_empty() {
+            if !clashes.is_empty() {
+                warnings.push(format!(
+                    "{}: {id} is not generated — the '{}' translation references messages \
+                     that can't share its arguments: {}",
+                    translation.location(),
+                    graph.lang.language_id,
+                    clashes.join("; "),
+                ));
+            }
             continue;
         }
         let violations: Vec<String> = violations.iter().map(ToString::to_string).collect();
@@ -246,6 +263,60 @@ fn unresolved_references(msg: &Message, contract: &Contract, graphs: &[BuildGrap
         ));
     }
     warnings
+}
+
+/// Where the inferred arguments of `msg` don't fit the messages in `referenced`,
+/// which one locale's translation (`graph`) formats with them.
+/// `infer_arguments` did this for the messages the default locale's message
+/// references; a translation can reference others, as can a term.
+///
+/// The message's own variables are left out, as in `infer_arguments`.
+fn argument_clashes(
+    msg: &Message,
+    referenced: &[String],
+    graph: &BuildGraph,
+    default_by_id: &ById,
+) -> Vec<String> {
+    let mut clashes = Vec::new();
+    for name in referenced {
+        let key = split_reference(name);
+        // The default locale decides the types and gaps.
+        let (Some(source), Some(translated)) = (default_by_id.get(&key), graph.by_id.get(&key))
+        else {
+            continue;
+        };
+        for arg in &msg.variables {
+            if msg.uses_variable(&arg.id) || !translated.uses_variable(&arg.id) {
+                continue;
+            }
+            if source.has_gap(&arg.id) {
+                clashes.push(format!(
+                    "${} is (Element) in {} but an argument of {}",
+                    arg.id,
+                    source.describe(),
+                    msg.describe(),
+                ));
+            }
+            let needed = source.variables.iter().find(|v| v.id == arg.id);
+            if let Some(needed) = needed
+                && needed.typ != VarType::Any
+                && needed.typ != arg.typ
+            {
+                let typ = match arg.typ {
+                    VarType::Any => "untyped".to_string(),
+                    typ => format!("({typ:?})"),
+                };
+                clashes.push(format!(
+                    "${} is ({:?}) in {} but {typ} in {}",
+                    arg.id,
+                    needed.typ,
+                    source.describe(),
+                    msg.describe(),
+                ));
+            }
+        }
+    }
+    clashes
 }
 
 /// Warn about messages that exist in non-default locales but are absent from

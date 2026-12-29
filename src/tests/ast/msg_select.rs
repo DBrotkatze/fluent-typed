@@ -92,8 +92,10 @@ fn typed() {
             pattern_refs: vec![Ref {
                 name: "var".to_string(),
                 kind: RefKind::Variable,
+                after_term: false,
             }],
             selectors: vec![Selector {
+                after_term: false,
                 variable: "var".to_string(),
                 keys: vec!["key1".to_string(), "other".to_string()],
             }],

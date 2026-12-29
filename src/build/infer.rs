@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::build::r#gen::param_name;
-use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType, Variable};
+use crate::build::typed::{Id, Message, RefKind, VarType, Variable};
 use crate::contract::split_reference;
 
 /// Messages by `(message, attribute)`.
@@ -101,9 +101,9 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
                                 "${} is ({:?}) in {} but ({:?}) in {}",
                                 var.id,
                                 known.typ,
-                                describe(decided_by),
+                                decided_by.describe(),
                                 var.typ,
-                                describe(source),
+                                source.describe(),
                             ));
                         }
                     }
@@ -113,17 +113,13 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
 
         for (i, (var, source)) in vars.iter().enumerate() {
             // Passing the variable would fill the gap with text.
-            let gap = sources.iter().find(|m| {
-                m.elements
-                    .iter()
-                    .any(|e| e.kind == ElementKind::Variable && e.name == var.id)
-            });
+            let gap = sources.iter().find(|m| m.has_gap(&var.id));
             if let Some(gap) = gap {
                 clashes.push(format!(
                     "${} is (Element) in {} but an argument in {}",
                     var.id,
-                    describe(gap),
-                    describe(source),
+                    gap.describe(),
+                    source.describe(),
                 ));
             }
             // `$user-name` and `$user_name` are one Rust name.
@@ -136,9 +132,9 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
                 clashes.push(format!(
                     "${} in {} and ${} in {} both become the parameter `{name}`",
                     other.id,
-                    describe(other_source),
+                    other_source.describe(),
                     var.id,
-                    describe(source),
+                    source.describe(),
                 ));
             }
         }
@@ -155,8 +151,4 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
         messages[idx].variables.extend(vars);
     }
     conflicts
-}
-
-fn describe(msg: &Message) -> String {
-    format!("{} ({})", msg.id, msg.location())
 }

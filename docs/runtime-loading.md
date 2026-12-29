@@ -100,9 +100,12 @@ This is the same check `new_external` runs.
 
 ## What isn't checked
 
-Argument *types* aren't checked at runtime (see above). One other mistake gives
+Argument *types* aren't checked at runtime (see above). Two other mistakes give
 wrong text, but no panic:
 
 - A term that uses a variable its caller doesn't pass, such as `-brand = Acme { $x }`
   used as `{ -brand }`, renders as `Acme {$x}`. (After a nested term reference the
   same mistake would panic, and that case *is* rejected.)
+- A message that references one the default locale's version doesn't, where the same
+  variable has another type or is an `(Element)`. The contract doesn't record this, so
+  only the build catches it.
