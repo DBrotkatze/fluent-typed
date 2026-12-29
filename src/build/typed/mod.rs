@@ -43,6 +43,11 @@ impl Message {
             .iter()
             .any(|r| r.kind == RefKind::Variable && r.name == name)
     }
+
+    /// Where the message is defined, as `file:line`.
+    pub fn location(&self) -> String {
+        format!("{}:{}", self.file, self.line)
+    }
 }
 
 /// Equality compares the *semantic* shape of a message — its id, comment,
@@ -91,6 +96,11 @@ impl Id {
             message: message.to_owned(),
             attribute: None,
         }
+    }
+
+    /// The id as a borrowed `(message, attribute)`, for lookups.
+    pub fn key(&self) -> (&str, Option<&str>) {
+        (self.message.as_str(), self.attribute.as_deref())
     }
 
     pub fn func_name(&self) -> String {

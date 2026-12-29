@@ -4,13 +4,9 @@ use std::borrow::Cow;
 
 use crate::build::LangBundle;
 use crate::build::infer::{ById, index};
-use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, Selector, VarType};
-use crate::contract::{RefGraph, Resolver, render_elements};
+use crate::build::typed::{ElementKind, Id, Message, Ref, RefKind, VarType};
+use crate::contract::{PatternRefs, RefGraph, Resolver, render_elements};
 use crate::ftl_refs::{RefsIncompat, check_refs};
-
-fn key(id: &Id) -> (&str, Option<&str>) {
-    (id.message.as_str(), id.attribute.as_deref())
-}
 
 /// The build's [`RefGraph`] for one locale: the references collected while
 /// parsing, so the check needs no second parse.
@@ -29,16 +25,12 @@ impl<'b> BuildGraph<'b> {
 }
 
 impl RefGraph for BuildGraph<'_> {
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
+    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
         let m = self.by_id.get(&(message, attribute))?;
-        Some(Cow::Borrowed(m.pattern_refs.as_slice()))
-    }
-
-    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]> {
-        match self.by_id.get(&(message, attribute)) {
-            Some(m) => Cow::Borrowed(m.selectors.as_slice()),
-            None => Cow::Borrowed(&[]),
-        }
+        Some((
+            Cow::Borrowed(m.pattern_refs.as_slice()),
+            Cow::Borrowed(m.selectors.as_slice()),
+        ))
     }
 
     fn message_exists(&self, message: &str) -> bool {
@@ -141,13 +133,13 @@ impl Analyzed {
 
             for graph in &others {
                 let lang = graph.lang.language_id.as_str();
-                let Some(translation) = graph.by_id.get(&key(id)) else {
+                let Some(translation) = graph.by_id.get(&id.key()) else {
                     missing_in.push(lang);
                     continue;
                 };
                 if let Err(incompatibilities) = contract.check(translation) {
                     compatible = false;
-                    let at = format!("{}:{}", msg.file, msg.line);
+                    let at = msg.location();
                     for incompatibility in incompatibilities {
                         warnings.push(format!(
                             "{}:{}: {id} is not generated — the '{lang}' translation {}",
@@ -169,13 +161,12 @@ impl Analyzed {
             } else if compatible {
                 let problems = match default.type_conflicts.get(id) {
                     Some(conflicts) => vec![format!(
-                        "{}:{}: {id} is not generated — the messages it references need \
+                        "{}: {id} is not generated — the messages it references need \
                          different types for the same variable: {}",
-                        msg.file,
-                        msg.line,
+                        msg.location(),
                         conflicts.join("; "),
                     )],
-                    None => unresolved_references(msg, &graphs),
+                    None => unresolved_references(msg, &contract, &graphs),
                 };
                 if problems.is_empty() {
                     common.insert(id.clone());
@@ -221,15 +212,12 @@ fn describe(incompatibility: &RefsIncompat, at: &str) -> String {
 /// resolves — the same check [`validate_ftl`](crate::validate_ftl) runs on
 /// external translations. Returns one warning per locale with a problem,
 /// starting with that locale's `file:line` and naming every problem found.
-fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
-    // The accessor's arguments. `(Element)` variables aren't among them: they
-    // are never passed.
-    let contract = Contract::of(msg);
+fn unresolved_references(msg: &Message, contract: &Contract, graphs: &[BuildGraph]) -> Vec<String> {
     let id = &msg.id;
 
     let mut warnings = Vec::new();
     for graph in graphs {
-        let Some(translation) = graph.by_id.get(&key(id)) else {
+        let Some(translation) = graph.by_id.get(&id.key()) else {
             continue; // missing messages are reported by the caller
         };
         let mut resolver = Resolver::new(graph);
@@ -237,6 +225,7 @@ fn unresolved_references(msg: &Message, graphs: &[BuildGraph]) -> Vec<String> {
             &id.message,
             id.attribute.as_deref(),
             &translation.pattern_refs,
+            // `(Element)` variables aren't among these: they are never passed.
             &contract.vars,
             &contract.bool_vars,
         );

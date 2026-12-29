@@ -10,9 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::build::LangBundle;
 use crate::build::infer::{index, referenced_messages};
-use crate::build::typed::{
-    Annotation, ElementKind, Id, Message, Ref, RefKind, VarType, annotation,
-};
+use crate::build::typed::{Annotation, ElementKind, Id, Message, RefKind, VarType, annotation};
 
 /// Every lint diagnostic produced from the parsed locales.
 pub struct Lints {
@@ -31,20 +29,18 @@ pub struct Lints {
 /// Run every lint. `default` is the default-language bundle (whose comments are
 /// the type contract); `common` is the set of message ids that get generated.
 pub fn check(langs: &[LangBundle], default: &LangBundle, common: &HashSet<Id>) -> Lints {
-    // Index every message's pattern references by message name once, so the
-    // per-message comment check is a hash lookup rather than a rescan of all
-    // messages — keeping the comment lints O(messages) rather than O(messages²).
-    let mut refs_by_message: HashMap<&str, Vec<&Ref>> = HashMap::new();
+    // Group each message's entries (its value and its attributes) by name once,
+    // so the per-message comment check is a hash lookup rather than a rescan of
+    // all messages — keeping the comment lints O(messages) rather than
+    // O(messages²).
+    let mut by_name: HashMap<&str, Vec<&Message>> = HashMap::new();
     for m in &default.messages {
-        refs_by_message
-            .entry(m.id.message.as_str())
-            .or_default()
-            .extend(&m.pattern_refs);
+        by_name.entry(m.id.message.as_str()).or_default().push(m);
     }
 
     let mut mistakes = Vec::new();
     for msg in &default.messages {
-        mistakes.extend(comment_mistakes(msg, &refs_by_message, &default.messages));
+        mistakes.extend(comment_mistakes(msg, &by_name[msg.id.message.as_str()]));
     }
     mistakes.extend(detached_comments(default));
     mistakes.sort();
@@ -101,34 +97,21 @@ pub fn check(langs: &[LangBundle], default: &LangBundle, common: &HashSet<Id>) -
 }
 
 /// L1 (typo'd keyword) and L2 (annotation of a non-existent variable/term),
-/// scanning one message's comment. `refs_by_message` maps each message name to
-/// every pattern reference of its value *and* its attributes, so an annotation
-/// pointing at an *attribute*'s variable is seen too.
-fn comment_mistakes(
-    msg: &Message,
-    refs_by_message: &HashMap<&str, Vec<&Ref>>,
-    messages: &[Message],
-) -> Vec<String> {
-    if msg.comment.is_empty() {
-        return Vec::new();
-    }
-    let no_refs = Vec::new();
-    let refs = refs_by_message
-        .get(msg.id.message.as_str())
-        .unwrap_or(&no_refs);
-
+/// scanning one message's comment. `entries` are the message's value *and* its
+/// attributes, so an annotation pointing at an *attribute*'s variable is seen
+/// too.
+fn comment_mistakes(msg: &Message, entries: &[&Message]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, line) in msg.comment.iter().enumerate() {
         let Some(a) = annotation(line) else { continue };
         let at = format!("{}:{}", msg.file, msg.comment_line + i);
         if a.is_recognized() {
-            if target_exists(&a, refs) {
+            if target_exists(&a, entries) {
                 continue;
             }
             let inferred = !a.is_term
-                && messages
+                && entries
                     .iter()
-                    .filter(|m| m.id.message == msg.id.message)
                     .any(|m| m.variables.iter().any(|v| v.id == a.name));
             if inferred {
                 out.push(format!(
@@ -160,13 +143,16 @@ fn comment_mistakes(
     out
 }
 
-fn target_exists(a: &Annotation, refs: &[&Ref]) -> bool {
+fn target_exists(a: &Annotation, entries: &[&Message]) -> bool {
     let kind = if a.is_term {
         RefKind::Term
     } else {
         RefKind::Variable
     };
-    refs.iter().any(|r| r.kind == kind && r.name == a.name)
+    entries
+        .iter()
+        .flat_map(|m| &m.pattern_refs)
+        .any(|r| r.kind == kind && r.name == a.name)
 }
 
 /// L3 — a standalone comment in the default locale shaped like a type
@@ -223,9 +209,10 @@ fn ineffective_annotations(lang: &LangBundle) -> Vec<String> {
 }
 
 /// Strict-only — the variables named in `untyped` that `msg` itself uses must
-/// resolve to a concrete type. An attribute's variables are typed via the parent message's
-/// comment, so they are checked here too. Variables annotated `(Element)`
-/// (listed in `element_vars` as `(message, variable)` pairs) are skipped.
+/// resolve to a concrete type. An attribute's variables are typed via the
+/// parent message's comment, so they are checked here too. Variables annotated
+/// `(Element)` (listed in `element_vars` as `(message, variable)` pairs) are
+/// skipped.
 fn untyped_variables(
     msg: &Message,
     untyped: &[&str],

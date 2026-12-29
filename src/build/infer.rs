@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::build::typed::{ElementKind, Id, Message, RefKind, VarType, Variable};
+use crate::build::typed::{Id, Message, RefKind, VarType, Variable};
 use crate::contract::split_reference;
 
 /// Messages by `(message, attribute)`.
@@ -23,9 +23,7 @@ pub(crate) type ById<'b> = HashMap<(&'b str, Option<&'b str>), &'b Message>;
 pub(crate) fn index(messages: &[Message]) -> ById<'_> {
     let mut by_id: ById = HashMap::with_capacity(messages.len());
     for m in messages {
-        by_id
-            .entry((m.id.message.as_str(), m.id.attribute.as_deref()))
-            .or_insert(m);
+        by_id.entry(m.id.key()).or_insert(m);
     }
     by_id
 }
@@ -69,19 +67,21 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
     let mut conflicts: HashMap<Id, Vec<String>> = HashMap::new();
     let mut inferred: Vec<(usize, Vec<Variable>)> = Vec::new();
 
+    // Most messages reference no other, and need no work.
+    let references = |m: &Message| m.pattern_refs.iter().any(|r| r.kind == RefKind::Message);
+    if !messages.iter().any(references) {
+        return conflicts;
+    }
+
     let by_id = index(messages);
-    for (idx, msg) in messages.iter().enumerate() {
+    for (idx, msg) in messages.iter().enumerate().filter(|(_, m)| references(m)) {
         // Each inferred variable, with the message that decided its type.
         let mut vars: Vec<(Variable, &Message)> = Vec::new();
         for source in referenced_messages(msg, &by_id) {
             for var in &source.variables {
-                // An `(Element)` variable is a gap, never passed, so it can't
-                // double as an argument.
-                let is_element = msg
-                    .elements
-                    .iter()
-                    .any(|e| e.kind == ElementKind::Variable && e.name == var.id);
-                if is_element || msg.uses_variable(&var.id) {
+                // Covers its `(Element)` variables too: they are gaps, never
+                // passed, so they can't double as arguments.
+                if msg.uses_variable(&var.id) {
                     continue;
                 }
                 match vars.iter_mut().find(|(v, _)| v.id == var.id) {
@@ -90,16 +90,14 @@ pub(crate) fn infer_arguments(messages: &mut [Message]) -> HashMap<Id, Vec<Strin
                     Some((known, decided_by)) => {
                         if var.typ != VarType::Any && var.typ != known.typ {
                             conflicts.entry(msg.id.clone()).or_default().push(format!(
-                                "${} is ({:?}) in {} ({}:{}) but ({:?}) in {} ({}:{})",
+                                "${} is ({:?}) in {} ({}) but ({:?}) in {} ({})",
                                 var.id,
                                 known.typ,
                                 decided_by.id,
-                                decided_by.file,
-                                decided_by.line,
+                                decided_by.location(),
                                 var.typ,
                                 source.id,
-                                source.file,
-                                source.line,
+                                source.location(),
                             ));
                         }
                     }

@@ -426,37 +426,7 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
             violations.extend(
                 incompatibilities
                     .into_iter()
-                    .map(|incompat| match incompat {
-                        RefsIncompat::UnknownVariable { variable } => {
-                            ContractViolation::UnknownVariable {
-                                message: contract.message.to_string(),
-                                attribute: contract.attribute.map(str::to_string),
-                                variable,
-                            }
-                        }
-                        RefsIncompat::ElementMismatch { expected, found } => {
-                            ContractViolation::ElementMismatch {
-                                message: contract.message.to_string(),
-                                expected: render_elements(&expected),
-                                found: render_elements(&found),
-                            }
-                        }
-                        RefsIncompat::BoolSelectorMismatch { variable, found } => {
-                            ContractViolation::BoolSelectorMismatch {
-                                message: contract.message.to_string(),
-                                attribute: contract.attribute.map(str::to_string),
-                                variable,
-                                found,
-                            }
-                        }
-                        RefsIncompat::BoolReferenceOutsideSelector { variable } => {
-                            ContractViolation::BoolReferenceOutsideSelector {
-                                message: contract.message.to_string(),
-                                attribute: contract.attribute.map(str::to_string),
-                                variable,
-                            }
-                        }
-                    }),
+                    .map(|i| to_violation(contract.message, contract.attribute, i)),
             );
         }
 
@@ -480,6 +450,43 @@ pub fn validate_ftl(bytes: &[u8], contracts: &[MessageContract]) -> Result<(), L
         Ok(())
     } else {
         Err(L10nError::Validation { violations })
+    }
+}
+
+/// Report `incompat` as a violation by `message` (or its `attribute`).
+fn to_violation(
+    message: &str,
+    attribute: Option<&str>,
+    incompat: RefsIncompat,
+) -> ContractViolation {
+    let message = message.to_string();
+    let attribute = attribute.map(str::to_string);
+    match incompat {
+        RefsIncompat::UnknownVariable { variable } => ContractViolation::UnknownVariable {
+            message,
+            attribute,
+            variable,
+        },
+        RefsIncompat::ElementMismatch { expected, found } => ContractViolation::ElementMismatch {
+            message,
+            expected: render_elements(&expected),
+            found: render_elements(&found),
+        },
+        RefsIncompat::BoolSelectorMismatch { variable, found } => {
+            ContractViolation::BoolSelectorMismatch {
+                message,
+                attribute,
+                variable,
+                found,
+            }
+        }
+        RefsIncompat::BoolReferenceOutsideSelector { variable } => {
+            ContractViolation::BoolReferenceOutsideSelector {
+                message,
+                attribute,
+                variable,
+            }
+        }
     }
 }
 
@@ -527,15 +534,15 @@ pub(crate) fn find_pattern<'a>(
     }
 }
 
+/// A pattern's references and selectors, borrowed if already collected.
+pub(crate) type PatternRefs<'a> = (Cow<'a, [Ref]>, Cow<'a, [Selector]>);
+
 /// What the [`Resolver`] needs to know about a translation: the references of
 /// each message pattern and term, and whether they exist.
 pub(crate) trait RefGraph {
-    /// The references of `message`'s value, or of its `attribute`; `None`
-    /// when that pattern isn't defined.
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>>;
-    /// The selectors of the same pattern, empty when it isn't defined. Only
-    /// asked for accessors with Boolean arguments.
-    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]>;
+    /// The references and selectors of `message`'s value, or of its
+    /// `attribute`; `None` when that pattern isn't defined.
+    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>>;
     /// Whether `message` is defined at all (with or without a value).
     fn message_exists(&self, message: &str) -> bool;
     /// The references of the term `name` (without `-`), or of its `attribute`;
@@ -551,16 +558,10 @@ pub(crate) struct AstGraph<'a> {
 }
 
 impl RefGraph for AstGraph<'_> {
-    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<Cow<'_, [Ref]>> {
+    fn message_refs(&self, message: &str, attribute: Option<&str>) -> Option<PatternRefs<'_>> {
         let pattern = find_pattern(&self.messages, message, attribute)?;
-        Some(Cow::Owned(find_refs_and_selectors(pattern).0))
-    }
-
-    fn message_selectors(&self, message: &str, attribute: Option<&str>) -> Cow<'_, [Selector]> {
-        match find_pattern(&self.messages, message, attribute) {
-            Some(pattern) => Cow::Owned(find_refs_and_selectors(pattern).1),
-            None => Cow::Borrowed(&[]),
-        }
+        let (refs, selectors) = find_refs_and_selectors(pattern);
+        Some((Cow::Owned(refs), Cow::Owned(selectors)))
     }
 
     fn message_exists(&self, message: &str) -> bool {
@@ -734,7 +735,7 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
     fn message(&mut self, r: &Ref, origin: &str, scope: Scope, walk: &mut Walk<'_>) {
         let (id, attribute) = split_reference(&r.name);
         let graph = self.graph;
-        let Some(refs) = graph.message_refs(id, attribute) else {
+        let Some((refs, selectors)) = graph.message_refs(id, attribute) else {
             let violation = if attribute.is_none() && graph.message_exists(id) {
                 ContractViolation::ReferencedMessageHasNoValue {
                     reference: r.name.clone(),
@@ -759,48 +760,16 @@ impl<'g, G: RefGraph> Resolver<'g, G> {
             _ => Scope::ReferencedMessage,
         };
         if walk.visited.insert(format!("{inner:?}:{}", r.name)) {
-            if inner == Scope::ReferencedMessage && !walk.bool_vars.is_empty() {
-                let selectors = graph.message_selectors(id, attribute);
-                self.bools(id, attribute, walk.bool_vars, &refs, &selectors);
+            // It sees the accessor's arguments, so a misused Boolean would
+            // render as the text "true" or "false".
+            if inner == Scope::ReferencedMessage {
+                for incompat in check_bools(walk.bool_vars, &refs, &selectors) {
+                    self.report(to_violation(id, attribute, incompat));
+                }
             }
             walk.stack.push(r.name.clone());
             self.walk(&refs, &r.name, inner, walk);
             walk.stack.pop();
-        }
-    }
-
-    /// Report where a referenced message misuses one of the accessor's Boolean
-    /// arguments, which would render as the text "true" or "false".
-    fn bools(
-        &mut self,
-        message: &str,
-        attribute: Option<&str>,
-        bool_vars: &[&str],
-        refs: &[Ref],
-        selectors: &[Selector],
-    ) {
-        for incompat in check_bools(bool_vars, refs, selectors) {
-            let message = message.to_string();
-            let attribute = attribute.map(str::to_string);
-            match incompat {
-                RefsIncompat::BoolSelectorMismatch { variable, found } => {
-                    self.report(ContractViolation::BoolSelectorMismatch {
-                        message,
-                        attribute,
-                        variable,
-                        found,
-                    });
-                }
-                RefsIncompat::BoolReferenceOutsideSelector { variable } => {
-                    self.report(ContractViolation::BoolReferenceOutsideSelector {
-                        message,
-                        attribute,
-                        variable,
-                    });
-                }
-                // `check_bools` only reports the two above.
-                RefsIncompat::UnknownVariable { .. } | RefsIncompat::ElementMismatch { .. } => {}
-            }
         }
     }
 
